@@ -72,7 +72,6 @@
 * [ ] **Opus Codec Integration**: Implement high-efficiency, variable-bitrate Opus encoding/decoding for studio-grade fidelity at low network bitrates.
 * [ ] **AAC Decoding Support**: Support native AAC stream passthrough for high-quality iOS and Android A2DP sources.
 * [ ] **Home Assistant Integration**: MQTT / REST discovery for automated multi-room volume and zone control.
-* [ ] **Squeezebox / LMS Emulation Layer**: SlimProto plugin compatibility for integration with Logitech Media Server ecosystems.
 
 ---
 

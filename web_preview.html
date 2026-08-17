@@ -1,0 +1,159 @@
+<!DOCTYPE HTML><html>
+<head>
+  <title>SonicStream v4.3 - Web Preview</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: Arial, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 15px; }
+    .container { max-width: 800px; margin: 0 auto; }
+    h1,h2 { color: #bb86fc; text-align: center; margin-top: 5px; }
+    .card { background: #1e1e1e; padding: 20px; margin-bottom: 20px; border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.5); width: 100%; }
+    .btn { background: #bb86fc; color: #000; padding: 10px 18px; border: none; border-radius: 5px; cursor: pointer; margin: 5px 3px; font-weight: bold; }
+    .btn:hover { background: #9965f4; }
+    .btn-teal { background: #03dac6; }
+    input[type=text], input[type=password], input[type=number], select {
+      padding: 8px; border-radius: 5px; border: 1px solid #333; background: #2c2c2c; color: #fff; margin: 5px 0; width: 100%; display: block;
+    }
+    .table-container { width: 100%; overflow-x: auto; margin-top: 10px; }
+    table { width: 100%; border-collapse: collapse; min-width: 450px; }
+    th,td { padding: 8px 6px; text-align: left; border-bottom: 1px solid #333; vertical-align: middle; }
+    th { color: #03dac6; }
+    td input, td select { margin: 0; display: inline-block; width: 100%; }
+    .status { color: #03dac6; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <div class="container">
+  <h1>SonicStream v4.3</h1>
+  <div class="card">
+    <h2>System Status</h2>
+    <p>Protocol: <span class="status" id="protocol">TCP</span> | Codec: <span class="status" id="codec">SBC</span> | WiFi Mode: <span class="status" id="wifiMode">STA</span></p>
+    <p>Volume: <span class="status" id="volVal">80</span>%</p>
+    <input type="range" id="volSlider" min="0" max="100" value="80" style="width:100%" onchange="setVolume(this.value)">
+    <p>IP: <span class="status" id="ipAddr">192.168.1.105</span></p>
+    <button class="btn btn-teal" onclick="setMode('udp')">UDP Mode</button>
+    <button class="btn btn-teal" onclick="setMode('tcp')">TCP Mode</button>
+    <button class="btn" onclick="setWifiMode('ap')">AP Mode</button>
+    <button class="btn" onclick="setWifiMode('sta')">STA Mode</button>
+    <div style="margin-top:15px; border-top: 1px solid #333; padding-top:10px;">
+      <p><strong>System Playout Delays:</strong></p>
+      <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+        <span style="min-width:110px;">UDP Delay (ms):</span>
+        <input type="number" id="playoutUdp" style="width:90px; margin:0;" value="30">
+        <button class="btn btn-teal" onclick="setSystemDelay('udp')">Set UDP</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span style="min-width:110px;">TCP Delay (ms):</span>
+        <input type="number" id="playoutTcp" style="width:90px; margin:0;" value="300">
+        <button class="btn btn-teal" onclick="setSystemDelay('tcp')">Set TCP</button>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>WiFi Configuration</h2>
+    <p><strong>AP Settings:</strong></p>
+    <input id="apSsid" placeholder="AP SSID" value="SonicStream_v4.3">
+    <input id="apPass" type="password" placeholder="AP Password" value="password123">
+    <button class="btn" onclick="saveAP()">Save AP</button>
+    <p style="margin-top:15px;"><strong>Home WiFi:</strong></p>
+    <input id="homeSsid" placeholder="Home SSID" value="MyHomeRouter">
+    <input id="homePass" type="password" placeholder="Home Password" value="secretpass">
+    <button class="btn" onclick="saveHome()">Save Home WiFi</button>
+    <button class="btn btn-teal" onclick="broadcastWifi()">Broadcast to Slaves</button>
+  </div>
+  <div class="card">
+    <h2>Slaves</h2>
+    <button class="btn" onclick="fetchSlaves()">Refresh</button>
+    <div class="table-container">
+      <table id="slaveTable"><thead><tr><th>Status</th><th>Name</th><th>MAC</th><th>Role</th><th>Delay</th></tr></thead><tbody></tbody></table>
+    </div>
+    <button class="btn btn-teal" style="width:100%;margin-top:15px" onclick="saveSlaves()">SAVE ALL</button>
+  </div>
+  <div class="card">
+    <h2>Equalizer (5 Band)</h2>
+    <p>EQ: <span class="status" id="eqStatus">ON</span>
+       <button class="btn btn-teal" onclick="toggleEQ(true)">ON</button>
+       <button class="btn" onclick="toggleEQ(false)">OFF</button></p>
+    <table style="width:100%">
+      <tr><td>60Hz</td><td><input type="range" id="eq0" min="-12" max="12" value="3" step="1" oninput="eqLabel(0)" onchange="setEQ(0)"></td><td id="eq0v">3dB</td></tr>
+      <tr><td>230Hz</td><td><input type="range" id="eq1" min="-12" max="12" value="1" step="1" oninput="eqLabel(1)" onchange="setEQ(1)"></td><td id="eq1v">1dB</td></tr>
+      <tr><td>910Hz</td><td><input type="range" id="eq2" min="-12" max="12" value="0" step="1" oninput="eqLabel(2)" onchange="setEQ(2)"></td><td id="eq2v">0dB</td></tr>
+      <tr><td>3.6kHz</td><td><input type="range" id="eq3" min="-12" max="12" value="2" step="1" oninput="eqLabel(3)" onchange="setEQ(3)"></td><td id="eq3v">2dB</td></tr>
+      <tr><td>14kHz</td><td><input type="range" id="eq4" min="-12" max="12" value="4" step="1" oninput="eqLabel(4)" onchange="setEQ(4)"></td><td id="eq4v">4dB</td></tr>
+    </table>
+    <button class="btn" onclick="resetEQ()" style="margin-top:10px">Reset Flat</button>
+  </div>
+  </div>
+<script>
+let slaves=[];
+function api(u,m,b){return fetch(u,{method:m||'GET',headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):null});}
+function fetchInfo(){
+  api('/api/system/info').then(r=>r.json()).then(d=>{
+    document.getElementById('protocol').innerText=d.protocol;
+    document.getElementById('codec').innerText=d.codec;
+    document.getElementById('wifiMode').innerText=d.wifi_mode;
+    document.getElementById('ipAddr').innerText=d.ip;
+    document.getElementById('apSsid').value=d.ap_ssid;
+    document.getElementById('homeSsid').value=d.home_ssid;
+    document.getElementById('playoutUdp').value=d.delay_udp;
+    document.getElementById('playoutTcp').value=d.delay_tcp;
+    document.getElementById('volVal').innerText=d.volume;
+    document.getElementById('volSlider').value=d.volume;
+    document.getElementById('eqStatus').innerText=d.eq_enabled?'ON':'OFF';
+    if(d.eq_gains){for(let i=0;i<5;i++){document.getElementById('eq'+i).value=d.eq_gains[i];eqLabel(i);}}
+  }).catch(()=>{
+    // Fallback mock data for local offline preview
+    document.getElementById('protocol').innerText="TCP";
+    document.getElementById('wifiMode').innerText="STA";
+    document.getElementById('ipAddr').innerText="192.168.1.105";
+  });
+}
+function fetchSlaves(){
+  api('/api/slaves').then(r=>r.json()).then(d=>{
+    renderSlaves(d);
+  }).catch(()=>{
+    // Mock slaves for offline preview
+    renderSlaves([
+      {name:"Living Room Left", mac:"AA:BB:CC:11:22:33", role:1, delay:15, online:true},
+      {name:"Living Room Right", mac:"AA:BB:CC:44:55:66", role:2, delay:15, online:true},
+      {name:"Kitchen Speaker C3", mac:"AA:BB:CC:77:88:99", role:3, delay:30, online:false}
+    ]);
+  });
+}
+function renderSlaves(d){
+  slaves=d;
+  let tb=document.querySelector('#slaveTable tbody');tb.innerHTML='';
+  d.forEach(s=>{
+    let dot=s.online?'\u{1F7E2}':'\u{1F534}';
+    tb.innerHTML+=`<tr><td>${dot}</td><td><input value="${s.name}" id="n_${s.mac.replace(/:/g,'')}"></td><td>${s.mac}</td>
+    <td><select id="r_${s.mac.replace(/:/g,'')}"><option value="left" ${s.role==1?'selected':''}>Left</option>
+    <option value="right" ${s.role==2?'selected':''}>Right</option><option value="stereo" ${s.role==3?'selected':''}>Stereo</option>
+    <option value="unassigned" ${s.role==0?'selected':''}>Unassigned</option></select></td>
+    <td><input type="number" value="${s.delay}" id="d_${s.mac.replace(/:/g,'')}" style="width:60px"></td></tr>`;
+  });
+}
+function setMode(m){if(confirm('Switch protocol?'))api('/api/system/mode?val='+m,'POST').then(()=>alert('Switching...'));}
+function setWifiMode(m){if(confirm('Switch WiFi mode?'))api('/api/wifi/mode?val='+m,'POST').then(()=>alert('Restarting...'));}
+function setVolume(v){
+  document.getElementById('volVal').innerText=v;
+  api('/api/system/volume?val='+v,'POST');
+}
+function setSystemDelay(m){
+  let val = document.getElementById(m=='udp'?'playoutUdp':'playoutTcp').value;
+  api('/api/system/delay?mode='+m+'&val='+val,'POST').then(()=>alert('Delay updated!'));
+}
+function saveAP(){api('/api/wifi/ap','POST',{ssid:document.getElementById('apSsid').value,pass:document.getElementById('apPass').value}).then(()=>alert('Saved!'));}
+function saveHome(){api('/api/wifi/home','POST',{ssid:document.getElementById('homeSsid').value,pass:document.getElementById('homePass').value}).then(()=>alert('Saved!'));}
+function broadcastWifi(){api('/api/wifi/broadcast','POST').then(()=>alert('Broadcast sent!'));}
+function saveSlaves(){
+  let u=slaves.map(s=>({mac:s.mac,name:document.getElementById('n_'+s.mac.replace(/:/g,'')).value,
+    role:document.getElementById('r_'+s.mac.replace(/:/g,'')).value,delay:document.getElementById('d_'+s.mac.replace(/:/g,'')).value}));
+  api('/api/slaves/bulk_update','POST',{slaves:u}).then(()=>{alert('Saved!');fetchSlaves();});
+}
+function eqLabel(b){document.getElementById('eq'+b+'v').innerText=document.getElementById('eq'+b).value+'dB';}
+function setEQ(b){api('/api/eq/set?band='+(b+1)+'&gain='+document.getElementById('eq'+b).value,'POST');}
+function toggleEQ(on){api('/api/eq/toggle?val='+(on?'on':'off'),'POST').then(()=>fetchInfo());}
+function resetEQ(){for(let i=0;i<5;i++){document.getElementById('eq'+i).value=0;eqLabel(i);setEQ(i);}}
+fetchInfo();fetchSlaves();setInterval(fetchSlaves,10000);
+</script>
+</body></html>

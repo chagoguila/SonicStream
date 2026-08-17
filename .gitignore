@@ -1,0 +1,10 @@
+# Build & IDE artifacts
+.vscode/
+.idea/
+*.elf
+*.bin
+*.hex
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -95,25 +95,60 @@ footer{text-align:center;color:var(--mut);font-size:.75rem;padding:0 0 30px}
 <body>
 <header><div class="hd">
  <div class="logo"><svg class="ic" viewBox="0 0 24 24" style="color:#fff"><path d="M3 10v4M7 6v12M11 3v18M15 7v10M19 10v4"/></svg></div>
- <div class="brand"><b>SonicStream</b><small>Master · v4.4</small></div>
+ <div class="brand"><b>SonicStream</b><small>Master · v5.2</small></div>
  <div class="conn"><i class="dot" id="cDot"></i><span id="cTxt">Conectando…</span></div>
 </div></header>
 <main>
  <section class="stats">
-  <div class="stat"><span>Protocolo</span><b id="sProto">—</b></div>
+  <div class="stat"><span>Perfil activo</span><b id="sProf">—</b></div>
+  <div class="stat"><span>Protocolo · Códec</span><b id="sProto">—</b></div>
   <div class="stat"><span>Red WiFi</span><b id="sWifi">—</b></div>
-  <div class="stat"><span>Dirección IP</span><b id="sIp">—</b></div>
   <div class="stat"><span>Esclavos online</span><b id="sSl">—</b></div>
  </section>
  <div class="grid">
+  <section class="card full">
+   <div class="ch"><h2><svg class="ic" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Modo rápido (Perfiles)</h2><span class="sp"></span><small style="color:var(--mut)">También seleccionable con el botón físico del Master</small></div>
+   <div class="f2">
+    <button class="btn" id="btnMusic" style="padding:14px;justify-content:flex-start;text-align:left" onclick="setProfile('music')">
+     <div><b style="display:block;font-size:.98rem">🎵 Modo Música (Alta Fidelidad)</b><span style="font-size:.78rem;color:var(--mut);font-weight:400">TCP · WiFi Doméstico (STA) · aptX (352 kbps) · Buffer seguro</span></div>
+    </button>
+    <button class="btn" id="btnVideo" style="padding:14px;justify-content:flex-start;text-align:left" onclick="setProfile('video')">
+     <div><b style="display:block;font-size:.98rem">🎬 Modo Video (Baja Latencia)</b><span style="font-size:.78rem;color:var(--mut);font-weight:400">UDP · Punto de Acceso (AP) · SBC-XQ (Bitpool 42) · 30 ms</span></div>
+    </button>
+   </div>
+  </section>
   <section class="card">
    <div class="ch"><h2><svg class="ic" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>Audio</h2></div>
    <span class="l">Volumen general</span>
    <div class="vol"><input type="range" id="vol" min="0" max="100" value="80"><b id="volV">80%</b></div>
    <hr>
-   <span class="l">Protocolo de transmisión</span>
-   <div class="seg" id="segProto"><button data-v="udp">UDP · baja latencia</button><button data-v="tcp">TCP · estable</button></div>
-   <p class="hint">Cambiar el protocolo reinicia el master y los esclavos.</p>
+   <div class="f2">
+    <div>
+     <span class="l">Protocolo de transmisión</span>
+     <div class="seg" id="segProto"><button data-v="udp">UDP · rápido</button><button data-v="tcp">TCP · estable</button></div>
+    </div>
+    <div>
+     <span class="l">Códec de audio</span>
+     <div class="seg" id="segCodec"><button data-v="sbc">SBC-XQ</button><button data-v="aptx">aptX</button></div>
+    </div>
+   </div>
+   <div style="margin-top:12px">
+    <span class="l">Calidad / Bitrate SBC-XQ (Bitpool — cambio en vivo sin reiniciar)</span>
+    <div class="seg" id="segBp" style="width:100%">
+     <button data-v="32" style="flex:1">32 · 209k</button>
+     <button data-v="42" style="flex:1">42 · 264k</button>
+     <button data-v="53" style="flex:1">53 · 325k</button>
+     <button data-v="64" style="flex:1">64 · 386k</button>
+    </div>
+   </div>
+   <div style="margin-top:12px">
+    <span class="l">Redundancia UDP (FEC — doble envío de paquetes en vivo)</span>
+    <div class="seg" id="segFec" style="width:100%">
+     <button data-v="off" style="flex:1">OFF · Liviano (2+ esclavos)</button>
+     <button data-v="on" style="flex:1">ON · Doble envío</button>
+    </div>
+    </div>
+   </div>
    <hr>
    <div class="f2">
     <div><span class="l">Retardo UDP (ms)</span><div class="row nw"><input type="number" id="dUdp" min="0" max="5000"><button class="btn" onclick="setDelay('udp')">Aplicar</button></div></div>
@@ -150,14 +185,35 @@ footer{text-align:center;color:var(--mut);font-size:.75rem;padding:0 0 30px}
   </section>
  </div>
 </main>
-<footer>SonicStream · Streaming de audio SBC multi-room</footer>
+<footer>SonicStream v5.2 · Streaming de audio SBC-XQ / aptX multi-room</footer>
 <div id="toasts"></div>
 <div class="mb" id="mb"><div class="md"><h3 id="mT"></h3><p id="mP"></p><div class="row"><button class="btn" id="mN">Cancelar</button><button class="btn p" id="mY">Confirmar</button></div></div></div>
 <script>
-/* PREVIEW ONLY: mocked API so the page can be opened from disk */
-(function(){const st={protocol:'TCP',codec:'SBC',wifi_mode:'STA',ip:'192.168.1.105',ap_ssid:'SonicStream_v4.3',home_ssid:'MiCasa',delay_udp:30,delay_tcp:300,volume:80,drop_threshold:10,eq_enabled:true,eq_gains:[3,1,0,-2,4]};
-const sl=[{name:'Living L',mac:'A4:CF:12:34:56:01',ip:'192.168.1.120',role:1,delay:0,online:true},{name:'Living R',mac:'A4:CF:12:34:56:02',ip:'192.168.1.121',role:2,delay:0,online:true},{name:'Cocina',mac:'34:85:18:AB:CD:03',ip:'192.168.1.122',role:3,delay:15,online:false}];
-window.fetch=(u,o)=>{console.log('[mock]',(o&&o.method)||'GET',u,(o&&o.body)||'');let b='{}';if(u.startsWith('/api/system/info'))b=JSON.stringify(st);else if(u==='/api/slaves')b=JSON.stringify(sl);return new Promise(r=>setTimeout(()=>r(new Response(b,{status:200})),120));};})();
+/* PREVIEW ONLY: mocked v5.2 API so the page can be opened locally from disk */
+(function(){
+ const st={protocol:'TCP',codec:'APTX',sbc_bitpool:42,fec_enabled:false,wifi_mode:'STA',wifi_fallback:false,ip:'192.168.100.25',ap_ssid:'SonicStream_v5.2',home_ssid:'MiCasa',delay_udp:30,delay_tcp:500,volume:80,drop_threshold:10,eq_enabled:true,eq_gains:[2,1,0,-1,3]};
+ const sl=[{name:'Living L',mac:'7C:87:CE:2F:E1:0C',ip:'192.168.100.35',role:1,delay:0,online:true},{name:'Living R',mac:'7C:87:CE:2F:D5:3C',ip:'192.168.100.36',role:2,delay:0,online:true},{name:'Cocina',mac:'34:85:18:AB:CD:03',ip:'192.168.100.40',role:3,delay:15,online:false}];
+ window.fetch=(u,o)=>{
+  console.log('[mock]',(o&&o.method)||'GET',u,(o&&o.body)||'');
+  let b='{}';
+  const q=new URLSearchParams((u.split('?')[1])||'');
+  if(u.startsWith('/api/system/info'))b=JSON.stringify(st);
+  else if(u==='/api/slaves')b=JSON.stringify(sl);
+  else if(u.startsWith('/api/system/profile')){
+   if(q.get('val')==='video'){st.protocol='UDP';st.codec='SBC';st.sbc_bitpool=42;st.wifi_mode='AP';st.ip='192.168.4.1';}
+   else{st.protocol='TCP';st.codec='APTX';st.wifi_mode='STA';st.ip='192.168.100.25';}
+   setTimeout(()=>loadInfo(),250);
+  }
+  else if(u.startsWith('/api/system/mode')){st.protocol=(q.get('val')||'tcp').toUpperCase();setTimeout(()=>loadInfo(),250);}
+  else if(u.startsWith('/api/system/codec')){st.codec=(q.get('val')||'aptx').toUpperCase();setTimeout(()=>loadInfo(),250);}
+  else if(u.startsWith('/api/system/bitpool')){st.sbc_bitpool=parseInt(q.get('val'))||42;}
+  else if(u.startsWith('/api/system/fec')){st.fec_enabled=(q.get('val')==='on');}
+  else if(u.startsWith('/api/system/volume')){st.volume=parseInt(q.get('val'))||80;}
+  else if(u.startsWith('/api/eq/toggle')){st.eq_enabled=(q.get('val')==='on');}
+  else if(u.startsWith('/api/wifi/mode')){st.wifi_mode=(q.get('val')||'sta').toUpperCase();st.ip=st.wifi_mode==='AP'?'192.168.4.1':'192.168.100.25';setTimeout(()=>loadInfo(),250);}
+  return new Promise(r=>setTimeout(()=>r(new Response(b,{status:200})),100));
+ };
+})();
 </script>
 <script>
 const $=i=>document.getElementById(i);
@@ -171,15 +227,20 @@ function ask(t,p,danger,yes){return new Promise(res=>{$('mT').textContent=t;$('m
 function fill(r){r.style.setProperty('--v',((r.value-r.min)/(r.max-r.min)*100)+'%');}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function conn(ok){$('cDot').className='dot '+(ok?'on':'off');$('cTxt').textContent=ok?'Conectado':'Sin conexión';}
-function seg(id,v){document.querySelectorAll('#'+id+' button').forEach(b=>b.classList.toggle('a',b.dataset.v===v));}
+function seg(id,v){document.querySelectorAll('#'+id+' button').forEach(b=>b.classList.toggle('a',b.dataset.v===String(v)));}
 function k(m){return m.replace(/:/g,'');}
 
 /* ---------- Estado del sistema ---------- */
 function loadInfo(){return api('/api/system/info').then(r=>r.json()).then(d=>{info=d;conn(true);
- $('sProto').textContent=d.protocol+' · '+d.codec;
- $('sWifi').textContent=d.wifi_mode==='AP'?(d.wifi_fallback?'AP (respaldo)':'Punto de acceso'):'WiFi doméstico';
- $('sIp').textContent=d.ip;
- seg('segProto',d.protocol.toLowerCase());seg('segWifi',d.wifi_mode.toLowerCase());
+ const isMusic=d.protocol==='TCP'&&d.codec==='APTX';
+ const isVideo=d.protocol==='UDP'&&d.codec==='SBC';
+ $('sProf').textContent=isMusic?'🎵 Música':(isVideo?'🎬 Video':'Personalizado');
+ $('btnMusic').className='btn'+(isMusic?' p':'');
+ $('btnVideo').className='btn'+(isVideo?' p':'');
+ $('sProto').textContent=d.protocol+' · '+(d.codec==='APTX'?'aptX':'SBC-XQ ('+(d.sbc_bitpool||42)+')');
+ $('sWifi').textContent=(d.wifi_mode==='AP'?(d.wifi_fallback?'AP (respaldo)':'AP'):'STA')+' · '+d.ip;
+ seg('segProto',d.protocol.toLowerCase());seg('segCodec',(d.codec||'SBC').toLowerCase());seg('segWifi',d.wifi_mode.toLowerCase());
+ seg('segBp',d.sbc_bitpool||42);seg('segFec',d.fec_enabled?'on':'off');
  $('eqOn').checked=!!d.eq_enabled;$('eq').classList.toggle('dis',!d.eq_enabled);
  if(first){first=false;$('apSsid').value=d.ap_ssid;$('homeSsid').value=d.home_ssid;
   $('dUdp').value=d.delay_udp;$('dTcp').value=d.delay_tcp;$('vol').value=d.volume;volLbl();
@@ -187,13 +248,27 @@ function loadInfo(){return api('/api/system/info').then(r=>r.json()).then(d=>{in
   if(d.wifi_fallback)toast('Modo AP de respaldo activo (WiFi doméstico no configurado o no disponible)','w');}
 }).catch(()=>conn(false));}
 
-/* ---------- Audio ---------- */
+/* ---------- Perfiles y Audio ---------- */
+function setProfile(p){
+ const t=p==='music'?'Activar Modo Música 🎵':'Activar Modo Video 🎬';
+ const desc=p==='music'?'Configura TCP + WiFi Doméstico (STA) + aptX y mayor buffer para máxima calidad y estabilidad musical.':'Configura UDP + Punto de Acceso (AP) + SBC-XQ (Bitpool 42) y baja latencia (30 ms) para sincronía de video.';
+ ask(t,desc+' El master y los esclavos se reiniciarán.',false,'Activar').then(ok=>{
+  if(ok)api('/api/system/profile?val='+p,'POST').then(()=>toast('Aplicando perfil '+p.toUpperCase()+'… reiniciando sistema','w')).catch(()=>toast('Error al cambiar perfil','e'));});}
 function volLbl(){const r=$('vol');$('volV').textContent=r.value+'%';fill(r);}
 $('vol').oninput=()=>{volLbl();clearTimeout(vt);vt=setTimeout(()=>api('/api/system/volume?val='+$('vol').value,'POST').catch(()=>toast('No se pudo cambiar el volumen','e')),150);};
 document.querySelectorAll('#segProto button').forEach(b=>b.onclick=()=>{const v=b.dataset.v;
  if(info.protocol&&info.protocol.toLowerCase()===v)return;
  ask('Cambiar a '+v.toUpperCase(),'El master y todos los esclavos se reiniciarán para aplicar el nuevo protocolo.',false,'Cambiar').then(ok=>{
   if(ok)api('/api/system/mode?val='+v,'POST').then(()=>toast('Cambiando protocolo… el sistema se reiniciará','w')).catch(()=>toast('Error al cambiar protocolo','e'));});});
+document.querySelectorAll('#segCodec button').forEach(b=>b.onclick=()=>{const v=b.dataset.v;
+ if(info.codec&&info.codec.toLowerCase()===v)return;
+ const lbl=v==='aptx'?'aptX (352 kbps · alta fidelidad)':'SBC-XQ (Bitpool '+(info.sbc_bitpool||42)+')';
+ ask('Cambiar códec a '+lbl,'El master y todos los esclavos sincronizarán el nuevo códec y se reiniciarán.',false,'Cambiar códec').then(ok=>{
+  if(ok)api('/api/system/codec?val='+v,'POST').then(()=>toast('Cambiando códec a '+v.toUpperCase()+'… reiniciando','w')).catch(()=>toast('Error al cambiar códec','e'));});});
+document.querySelectorAll('#segBp button').forEach(b=>b.onclick=()=>{const v=b.dataset.v;
+ api('/api/system/bitpool?val='+v,'POST').then(()=>{info.sbc_bitpool=parseInt(v);seg('segBp',v);toast('Bitpool SBC-XQ ajustado a '+v);loadInfo();}).catch(()=>toast('Error al ajustar bitpool','e'));});
+document.querySelectorAll('#segFec button').forEach(b=>b.onclick=()=>{const v=b.dataset.v;
+ api('/api/system/fec?val='+v,'POST').then(()=>{info.fec_enabled=(v==='on');seg('segFec',v);toast('Redundancia UDP (FEC) '+(v==='on'?'activada':'desactivada'));}).catch(()=>toast('Error al cambiar FEC','e'));});
 function setDelay(m){const v=parseInt($(m=='udp'?'dUdp':'dTcp').value);
  if(isNaN(v)||v<0||v>5000){toast('Valor de retardo inválido (0–5000 ms)','w');return;}
  api('/api/system/delay?mode='+m+'&val='+v,'POST').then(()=>toast('Retardo '+m.toUpperCase()+' = '+v+' ms')).catch(()=>toast('Error al guardar retardo','e'));}

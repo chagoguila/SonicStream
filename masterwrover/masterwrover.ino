@@ -1,16 +1,19 @@
 /**
  * =================================================================================
- * Master WROVER - SonicStream v4.2 (Dual-Protocol + Home WiFi)
+ * Master WROVER - SonicStream v5.2 (Modo Música / Modo Video + Dual-Codec)
  * =================================================================================
- * New Features:
- * 1. Dual WiFi Mode: AP (Access Point) or STA (Station - Home WiFi)
- * 2. NVS persistence for both AP and Home WiFi credentials
- * 3. Serial/WebServer configuration for WiFi mode and credentials
- * 4. Broadcast WiFi changes to slaves
+ * Features:
+ * 1. Dual Profiles (toggled via Master BOOT button or Web UI):
+ *    - Modo Música (Default): TCP + Home WiFi (STA, auto-AP fallback) + aptX (500ms buffer)
+ *    - Modo Video (Low Latency): UDP + Direct AP + SBC-XQ Bitpool 42 (30ms buffer)
+ * 2. Selectable SBC-XQ Bitpool (32, 42, 53, 64) on the fly via WebServer/Serial
+ * 3. Configurable UDP Redundancy (FEC ON/OFF) on the fly via WebServer/Serial
+ * 4. Multi-Slave optimization: Core rebalance + smooth clock sync + fast AP/STA reconnect
  */
 
 #include "AudioTools.h"
 #include "AudioTools/AudioCodecs/CodecSBC.h"
+#include "openaptx.h"
 #include "driver/i2s.h"
 #include <Preferences.h>
 #include <WebServer.h>
@@ -34,23 +37,26 @@
 
 #define SBC_BLOCKS 16
 #define SBC_SUBBANDS 8
-#define SBC_BITPOOL 53
-#define SBC_ALLOCATION 1
+#define DEFAULT_SBC_BITPOOL 42 // v5.1: Default SBC-XQ Bitpool 42 (~264 kbps, 96-byte frames)
+#define SBC_ALLOCATION SBC_AM_LOUDNESS
 
 #define MAX_PACKET_SIZE 1460
-#define MAX_UDP_PAYLOAD 250
+#define MAX_UDP_PAYLOAD 560 // v5.2: Fits 4 SBC-XQ frames (~11.6ms, ~86 pkt/s)
 #define MAX_TCP_PAYLOAD 1440
 #define DEFAULT_DROP_THRESHOLD 10
 uint16_t playout_delay_udp = 30;
-uint16_t playout_delay_tcp = 2000;
+uint16_t playout_delay_tcp = 500; // v5.1: Default 500ms for Modo Música safety
 uint8_t system_volume = 80;
-#define SYNC_PERIOD_SECONDS 10
+uint8_t sbc_bitpool = DEFAULT_SBC_BITPOOL;
+volatile bool udp_fec_enabled = false; // v5.2: Optional UDP redundancy (FEC), default OFF for lighter multi-slave airtime
+volatile bool codecReloadRequested = false;
+#define SYNC_PERIOD_SECONDS 5 // v5.2: 5s sync period + immediate SYNC_PULSE on slave connect
 #define MAX_SLAVES 10
 #define MAX_TCP_CLIENTS 10
 #define SBC_QUEUE_SIZE 400
 
 // Default AP credentials
-#define DEFAULT_AP_SSID "SonicStream_v4.3"
+#define DEFAULT_AP_SSID "SonicStream_v5.2"
 #define DEFAULT_AP_PASSWORD "password123"
 #define DEFAULT_AP_CHANNEL 0 // 0 means AUTO channel selection
 
@@ -63,7 +69,7 @@ uint16_t config_port = 1235;
 // =================================================================================
 
 enum StreamMode : uint8_t { MODE_UDP, MODE_TCP };
-enum AudioCodecType : uint8_t { CODEC_SBC = 0 };
+enum AudioCodecType : uint8_t { CODEC_SBC = 0, CODEC_APTX = 1 };
 enum WiFiOpMode : uint8_t { WIFI_OP_AP, WIFI_OP_STA };
 enum SlaveRole : uint8_t {
   ROLE_UNASSIGNED,
@@ -76,7 +82,19 @@ enum PacketType : uint8_t { AUDIO_PACKET, FEC_PACKET, SYNC_PULSE };
 enum ConfigPacketType : uint8_t {
   CFG_ROLE_DELAY = 0,
   CFG_WIFI_CREDS = 1,
-  CFG_WIFI_MODE = 2
+  CFG_WIFI_MODE = 2,
+  CFG_SLAVE_REBOOT = 3 // v4.4: Remote reboot (slaves only)
+};
+
+// v4.4: Remote slave reboot. 12 bytes -> unique size vs. other config packets
+// (MasterConfig=6, SlaveAnnounce=11, WiFiCreds=130). target_mac FF:FF:FF:FF:FF:FF
+// means "all slaves". The master never reacts to this packet.
+#define SLAVE_REBOOT_MAGIC 0x52424F54 // "RBOT"
+struct __attribute__((packed)) SlaveRebootPacket {
+  uint8_t packet_type; // CFG_SLAVE_REBOOT
+  uint32_t magic;      // SLAVE_REBOOT_MAGIC
+  uint8_t target_mac[6];
+  uint8_t reserved;
 };
 
 struct __attribute__((packed)) NetworkPacket {
@@ -95,6 +113,8 @@ struct __attribute__((packed)) SlaveConfigPacket {
   uint8_t mode;
   uint8_t is_switching;
   AudioCodecType codec;
+  uint8_t wifi_mode;
+  uint8_t sbc_bitpool;
 };
 
 struct __attribute__((packed)) WiFiCredsPacket {
@@ -136,7 +156,7 @@ char ap_password[32] = DEFAULT_AP_PASSWORD;
 char home_ssid[32] = "";
 char home_password[32] = "";
 int wifi_channel = DEFAULT_AP_CHANNEL;
-WiFiOpMode wifiOpMode = WIFI_OP_AP;
+WiFiOpMode wifiOpMode = WIFI_OP_STA; // v5.1: Default Modo Música (STA, falls back to AP if no home_ssid)
 
 // Instances & Locks
 Preferences preferences;
@@ -157,9 +177,9 @@ SemaphoreHandle_t clientsLock;
 SemaphoreHandle_t psram_buffer_lock;
 QueueHandle_t sbc_packet_queue;
 
-// State
+// State (v5.1: Modo Música defaults -> TCP + aptX)
 StreamMode currentMode = MODE_TCP;
-AudioCodecType currentCodec = CODEC_SBC;
+AudioCodecType currentCodec = CODEC_APTX;
 slave_info_t configured_slaves[MAX_SLAVES];
 
 // =================================================================================
@@ -249,13 +269,17 @@ void applySoftKneeLimiter(int16_t *samples, int numSamples) {
 int configured_slave_count = 0;
 uint32_t packet_sequence_number = 0;
 uint32_t ackMask = 0;
-bool isSwitching = false;
+volatile bool isSwitching = false;
 unsigned long switchingStartTime = 0;
 bool systemReady = false;
 bool pendingWiFiCredsBroadcast = false;
+bool wifiFallbackActive = false; // v4.4: True if STA configured had no SSID or fell back to AP
+volatile unsigned long lastStationAssocTime = 0;
+uint8_t prevApStationCount = 0;
 
 // Timing Globals
-unsigned long lastSync = 0, lastBcast = 0, lastHeartbeat = 0;
+volatile unsigned long lastSync = 0;
+unsigned long lastBcast = 0, lastHeartbeat = 0;
 
 // =================================================================================
 // 3. FORWARD DECLARATIONS
@@ -266,15 +290,26 @@ void loadConfig();
 void saveWiFiConfig();
 void loadWiFiConfig();
 void clearConfig();
+void applyProfile(bool musicMode);
 void sendConfigToSlave(int idx, bool force = false);
 void broadcastWiFiCreds();
 void sendWiFiCredsToIP(uint32_t ip);
+int sendRebootToSlaves(int idx = -1);
 void parseCommand(String command);
 void printHelp();
 int findSlave(String id);
 String macToString(const uint8_t *mac);
 const char *roleToString(SlaveRole role);
 int findBestChannel();
+String jsonEscape(const char *s);
+
+bool hasConnectedTcpClient() {
+  for (int i = 0; i < MAX_TCP_CLIENTS; i++) {
+    if (audioClients[i] && audioClients[i]->connected())
+      return true;
+  }
+  return false;
+}
 
 // =================================================================================
 // 4. AUDIO OUTPUT PACKER
@@ -286,8 +321,14 @@ private:
   bool pending_active = false;
 
   void send_pending() {
-    if (!pending_active || pending_packet.len == 0)
+    if (!pending_active || pending_packet.len == 0 || isSwitching) {
+      pending_active = false;
+      pending_packet.len = 0;
       return;
+    }
+    uint16_t d =
+        (currentMode == MODE_TCP) ? playout_delay_tcp : playout_delay_udp;
+    pending_packet.timestamp = micros() + (d * 1000);
     pending_packet.sequence_number = packet_sequence_number++;
     xQueueSend(sbc_packet_queue, &pending_packet, 0);
     pending_active = false;
@@ -295,21 +336,31 @@ private:
   }
 
 public:
+  void reset() {
+    pending_active = false;
+    pending_packet.len = 0;
+  }
+
   size_t write(const uint8_t *data, size_t len) {
+    if (len == 0 || isSwitching)
+      return len;
+
+    // v5.2: In TCP mode use 1024B for aptX (8x128B = 23.2ms) or MAX_TCP_PAYLOAD for SBC.
+    // In UDP mode use 512B for aptX (4x128B = 11.6ms, ~86 pkt/s) or 4 SBC frames (~11.6ms).
     size_t chunk_size =
-        (currentMode == MODE_TCP) ? MAX_TCP_PAYLOAD : MAX_UDP_PAYLOAD;
-
-    // Safety check - though we should never get > chunk_size from SBC if
-    // configured right, but SBC encoder writes block by block.
-
-    if (len == 0)
-      return 0;
+        (currentCodec == CODEC_APTX)
+            ? ((currentMode == MODE_TCP) ? 1024 : 512)
+            : ((currentMode == MODE_TCP) ? MAX_TCP_PAYLOAD
+                                         : min((size_t)MAX_UDP_PAYLOAD, len * 4));
 
     // If we have an active packet, check if this new data fits
     if (pending_active) {
       if (pending_packet.len + len <= chunk_size) {
         memcpy(pending_packet.data + pending_packet.len, data, len);
         pending_packet.len += len;
+        if (pending_packet.len == chunk_size) {
+          send_pending();
+        }
         return len;
       } else {
         // Doesn't fit, send current
@@ -317,60 +368,126 @@ public:
       }
     }
 
-    // Start new packet if needed
-    // Note: If len > chunk_size, we might need a loop, but CodecSBC usually
-    // writes small blocks. We'll assume the caller (SBCEncoder) writes small
-    // chunks.
-
     pending_active = true;
     pending_packet.type = AUDIO_PACKET;
     pending_packet.codec = currentCodec;
     pending_packet.volume = system_volume;
-    uint16_t d =
-        (currentMode == MODE_TCP) ? playout_delay_tcp : playout_delay_udp;
-    pending_packet.timestamp = micros() + (d * 1000);
     pending_packet.len = 0;
 
-    // If incoming data is larger than max payload, we must split it?
-    // SBC chunks are usually small (~100 bytes).
-    // But to be safe, we just copy what fits.
     size_t to_copy = min(len, (size_t)chunk_size);
     memcpy(pending_packet.data, data, to_copy);
     pending_packet.len = to_copy;
 
-    return to_copy; // We claim we consumed 'to_copy'.
+    if (pending_packet.len == chunk_size) {
+      send_pending();
+    }
+
+    return to_copy;
   }
 };
 QueueOutput queueOutput;
 
+class FastAptxEncoder : public AudioEncoder {
+protected:
+  struct aptx_context *ctx = nullptr;
+  Print *p_print = nullptr;
+  uint8_t in_buf[768];  // 256 samples (128 stereo frames) * 3 bytes (24-bit)
+  int in_pos = 0;
+  uint8_t out_buf[128]; // 128 stereo frames / 4 = 32 aptX codewords * 4 bytes = 128 bytes
+
+public:
+  FastAptxEncoder() {}
+  ~FastAptxEncoder() { end(); }
+
+  bool begin() override {
+    if (ctx) aptx_finish(ctx);
+    ctx = aptx_init(0); // 0 = standard aptX (352.8 kbps, 4:1 ratio)
+    in_pos = 0;
+    return ctx != nullptr;
+  }
+
+  void end() override {
+    if (ctx) {
+      aptx_finish(ctx);
+      ctx = nullptr;
+    }
+  }
+
+  const char *mime() override { return "audio/aptx"; }
+  void setAudioInfo(AudioInfo info) override { AudioEncoder::setAudioInfo(info); }
+  void setOutput(Print &out_stream) override { p_print = &out_stream; }
+  operator bool() override { return ctx != nullptr; }
+
+  size_t write(const uint8_t *data, size_t len) override {
+    if (!ctx || !p_print) return 0;
+    const int16_t *samples = (const int16_t *)data;
+    size_t num_samples = len / 2;
+
+    for (size_t i = 0; i < num_samples; i++) {
+      int16_t s = samples[i];
+      in_buf[in_pos++] = 0;
+      in_buf[in_pos++] = (uint8_t)(s & 0xFF);
+      in_buf[in_pos++] = (uint8_t)((s >> 8) & 0xFF);
+
+      if (in_pos == 768) { // Full 512B PCM block (128 stereo frames) -> single aptx_encode call
+        size_t written = 0;
+        aptx_encode(ctx, in_buf, 768, out_buf, sizeof(out_buf), &written);
+        if (written > 0) {
+          p_print->write(out_buf, written);
+        }
+        in_pos = 0;
+      }
+    }
+    return len;
+  }
+};
+
 void setup_codec() {
+  queueOutput.reset();
   if (audioEncoder) { delete audioEncoder; audioEncoder = nullptr; }
   if (encodedOutput) { delete encodedOutput; encodedOutput = nullptr; }
-  
-  SBCEncoder *sbc = new SBCEncoder();
-  AudioInfo sbc_info(SAMPLE_RATE, 2, 16);
-  sbc->begin();
-  sbc->setAudioInfo(sbc_info);
-  
-  encodedOutput = new EncodedAudioOutput(&queueOutput, sbc);
-  encodedOutput->setAudioInfo(sbc_info);
-  encodedOutput->begin();
-  
-  audioEncoder = sbc;
-  Serial.println("Codec: SBC initialized.");
+
+  AudioInfo info(SAMPLE_RATE, 2, 16);
+
+  if (currentCodec == CODEC_APTX) {
+    FastAptxEncoder *aptx = new FastAptxEncoder();
+    aptx->setAudioInfo(info);
+    aptx->begin();
+    encodedOutput = new EncodedAudioOutput(&queueOutput, aptx);
+    encodedOutput->setAudioInfo(info);
+    encodedOutput->begin();
+    audioEncoder = aptx;
+    Serial.println("Codec: aptX (352.8 kbps) initialized.");
+  } else {
+    SBCEncoder *sbc = new SBCEncoder(SBC_SUBBANDS, SBC_BLOCKS, sbc_bitpool, SBC_ALLOCATION);
+    sbc->setAudioInfo(info);
+    sbc->begin();
+    encodedOutput = new EncodedAudioOutput(&queueOutput, sbc);
+    encodedOutput->setAudioInfo(info);
+    encodedOutput->begin();
+    audioEncoder = sbc;
+    Serial.printf("Codec: SBC-XQ (Bitpool %d) initialized.\n", sbc_bitpool);
+  }
 }
 
 // =================================================================================
 // 5. AUDIO PROCESSING TASKS (CORE 1)
 // =================================================================================
 
+TaskHandle_t encoderTaskHandle = NULL;
+
 void i2s_reader_task(void *pv) {
-  uint8_t temp[2048];
+  // v5.2: Read 512-byte (2.9ms) chunks matching PCM_BUFFER_SIZE and 128-frame DMA descriptors
+  // so sbc_encoder_task encodes 1 frame smoothly every 2.9ms instead of bursting 4 frames every 11.6ms!
+  uint8_t temp[PCM_BUFFER_SIZE];
   while (true) {
     size_t br = 0;
     if (i2s_read(I2S_NUM, temp, sizeof(temp), &br, pdMS_TO_TICKS(100)) ==
             ESP_OK &&
         br > 0) {
+      if (isSwitching) {
+        continue; // Do not buffer audio while switching modes/codecs
+      }
       xSemaphoreTake(psram_buffer_lock, portMAX_DELAY);
       if (i2s_input_buffer.filled + br <= i2s_input_buffer.capacity) {
         size_t first =
@@ -387,14 +504,24 @@ void i2s_reader_task(void *pv) {
         i2s_input_buffer.filled += br;
       }
       xSemaphoreGive(psram_buffer_lock);
+      if (encoderTaskHandle != NULL) {
+        xTaskNotifyGive(encoderTaskHandle);
+      }
     }
   }
 }
 
 void broadcastSystemHeartbeat() {
-  SlaveConfigPacket p = {ROLE_SYSTEM_HEARTBEAT, 0, (uint8_t)currentMode, 0, currentCodec};
+  SlaveConfigPacket p = {
+      ROLE_SYSTEM_HEARTBEAT, 0, (uint8_t)currentMode,
+      isSwitching ? (uint8_t)1 : (uint8_t)0, currentCodec,
+      (uint8_t)wifiOpMode, sbc_bitpool};
   WiFiUDP udp;
   udp.beginPacket(multicast_ip, config_port);
+  udp.write((uint8_t *)&p, sizeof(p));
+  udp.endPacket();
+  // v5.2: Also send subnet broadcast so slaves in STA mode immediately discover Master IP
+  udp.beginPacket(IPAddress(255, 255, 255, 255), config_port);
   udp.write((uint8_t *)&p, sizeof(p));
   udp.endPacket();
 }
@@ -402,82 +529,92 @@ void broadcastSystemHeartbeat() {
 void sbc_encoder_task(void *pv) {
   setup_codec();
   uint8_t proc[PCM_BUFFER_SIZE];
-  // Variables movidas a global
 
   while (true) {
-    bool worked = false;
-    xSemaphoreTake(psram_buffer_lock, portMAX_DELAY);
-    if (i2s_input_buffer.filled >= PCM_BUFFER_SIZE) {
-      size_t first = min((size_t)PCM_BUFFER_SIZE,
-                         i2s_input_buffer.capacity - i2s_input_buffer.read_ptr);
-      memcpy(proc, i2s_input_buffer.buffer + i2s_input_buffer.read_ptr, first);
-      i2s_input_buffer.read_ptr =
-          (i2s_input_buffer.read_ptr + first) % i2s_input_buffer.capacity;
-      if (PCM_BUFFER_SIZE > first) {
-        memcpy(proc + first,
-               i2s_input_buffer.buffer + i2s_input_buffer.read_ptr,
-               PCM_BUFFER_SIZE - first);
-        i2s_input_buffer.read_ptr += (PCM_BUFFER_SIZE - first);
-      }
-      i2s_input_buffer.filled -= PCM_BUFFER_SIZE;
-      worked = true;
+    if (codecReloadRequested && !isSwitching) {
+      codecReloadRequested = false;
+      setup_codec();
     }
-    xSemaphoreGive(psram_buffer_lock);
 
-    if (worked) {
-      // v4.2 DSP PIPELINE: EQ → Soft-Knee Limiter → SBC Encoder
-      int16_t *samples = (int16_t *)proc;
-      int numSamples = PCM_BUFFER_SIZE / 2;
-
-      // Stage 1: 5-Band Parametric Equalizer
-      // Applied first because EQ boost can create peaks
-      applyEQ(samples, numSamples);
-
-      // Stage 2: Soft-Knee Limiter (replaces old 0.9x linear attenuation)
-      // Only compresses samples above 85% of max (2:1 ratio).
-      // Preserves full dynamic range for quiet/medium signals.
-      applySoftKneeLimiter(samples, numSamples);
-
-      if (encodedOutput != nullptr) {
-        encodedOutput->write(proc, PCM_BUFFER_SIZE);
+    // v5.1: Track SoftAP station associations. Pause audio streaming when:
+    // 1) System is switching protocol/codec/profile (isSwitching == true)
+    // 2) In AP mode with 0 connected stations (keeps SoftAP radio 100% free for WPA2 handshake)
+    // 3) Within 1200ms after a new station associates to SoftAP (lets DHCP + Announce/TCP connect finish cleanly)
+    // 4) In TCP mode when 0 TCP clients are connected
+    bool isApMode = (WiFi.getMode() & WIFI_AP) != 0;
+    uint8_t staCount = isApMode ? WiFi.softAPgetStationNum() : 1;
+    if (isApMode) {
+      if (staCount > prevApStationCount) {
+        lastStationAssocTime = millis();
+        Serial.printf("AP: Station associated (total=%d), pausing audio briefly for handshake...\n", staCount);
       }
+      prevApStationCount = staCount;
+    }
+
+    static bool prevPauseAudio = false;
+    bool pauseAudio = isSwitching ||
+                      (isApMode && staCount == 0) ||
+                      (isApMode && lastStationAssocTime > 0 && (millis() - lastStationAssocTime < 1200)) ||
+                      (currentMode == MODE_TCP && !hasConnectedTcpClient());
+
+    if (pauseAudio) {
+      xSemaphoreTake(psram_buffer_lock, portMAX_DELAY);
+      i2s_input_buffer.read_ptr = 0;
+      i2s_input_buffer.write_ptr = 0;
+      i2s_input_buffer.filled = 0;
+      xSemaphoreGive(psram_buffer_lock);
+      queueOutput.reset();
+      if (sbc_packet_queue != NULL && (isSwitching || !prevPauseAudio)) {
+        xQueueReset(sbc_packet_queue);
+      }
+      prevPauseAudio = true;
     } else {
-      taskYIELD();
-      vTaskDelay(1);
+      prevPauseAudio = false;
+      bool hasMore = false;
+      while (true) {
+        bool worked = false;
+        xSemaphoreTake(psram_buffer_lock, portMAX_DELAY);
+        if (i2s_input_buffer.filled >= PCM_BUFFER_SIZE) {
+          size_t first = min((size_t)PCM_BUFFER_SIZE,
+                             i2s_input_buffer.capacity - i2s_input_buffer.read_ptr);
+          memcpy(proc, i2s_input_buffer.buffer + i2s_input_buffer.read_ptr, first);
+          i2s_input_buffer.read_ptr =
+              (i2s_input_buffer.read_ptr + first) % i2s_input_buffer.capacity;
+          if (PCM_BUFFER_SIZE > first) {
+            memcpy(proc + first,
+                   i2s_input_buffer.buffer + i2s_input_buffer.read_ptr,
+                   PCM_BUFFER_SIZE - first);
+            i2s_input_buffer.read_ptr += (PCM_BUFFER_SIZE - first);
+          }
+          i2s_input_buffer.filled -= PCM_BUFFER_SIZE;
+          worked = true;
+          hasMore = (i2s_input_buffer.filled >= PCM_BUFFER_SIZE);
+        }
+        xSemaphoreGive(psram_buffer_lock);
+
+        if (!worked) break;
+
+        int16_t *samples = (int16_t *)proc;
+        int numSamples = PCM_BUFFER_SIZE / 2;
+
+        applyEQ(samples, numSamples);
+        applySoftKneeLimiter(samples, numSamples);
+
+        if (encodedOutput != nullptr) {
+          encodedOutput->write(proc, PCM_BUFFER_SIZE);
+        }
+
+        if (!hasMore) break;
+      }
     }
 
-    if (millis() - lastSync > (SYNC_PERIOD_SECONDS * 1000)) {
+    // Wait for notification from i2s_reader_task (or wake up after 2ms max)
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
+
+    if (!isSwitching && (millis() - lastSync > (SYNC_PERIOD_SECONDS * 1000))) {
       NetworkPacket sp = {SYNC_PULSE, currentCodec, system_volume, (uint32_t)micros(), 0, 0, {0}};
       xQueueSend(sbc_packet_queue, &sp, 0);
       lastSync = millis();
-    }
-    if (millis() - lastBcast > 2000) {
-      xSemaphoreTake(slaveLock, portMAX_DELAY);
-      for (int i = 0; i < configured_slave_count; i++)
-        sendConfigToSlave(i, isSwitching);
-      xSemaphoreGive(slaveLock);
-      lastBcast = millis();
-    }
-    if (millis() - lastHeartbeat > 5000) {
-      broadcastSystemHeartbeat();
-      if (pendingWiFiCredsBroadcast) {
-        broadcastWiFiCreds();
-        pendingWiFiCredsBroadcast = false;
-      }
-      lastHeartbeat = millis();
-    }
-    if (isSwitching) {
-      uint32_t mask = (1 << configured_slave_count) - 1;
-      bool timeout = (millis() - switchingStartTime > 10000);
-      bool minWait = (millis() - switchingStartTime > 2000);
-      if ((ackMask == mask && minWait && configured_slave_count > 0) ||
-          (configured_slave_count == 0 && minWait) || timeout) {
-        Serial.println(timeout ? "Protocol switch timeout."
-                               : "Protocol switch sync complete.");
-        delay(1000);
-        saveConfig();
-        ESP.restart();
-      }
     }
   }
 }
@@ -492,19 +629,23 @@ void udp_sender_task(void *pv) {
   const size_t headerSize = offsetof(NetworkPacket, data);
   while (true) {
     if (xQueueReceive(sbc_packet_queue, &pkt, portMAX_DELAY) == pdPASS) {
-      // 1. Transmisión primaria
+      if (isSwitching) continue;
+
+      if (pkt.type == SYNC_PULSE) {
+        pkt.timestamp = micros();
+      }
+
+      // 1. Primary multicast transmission
       udp.beginPacket(multicast_ip, stream_port);
       udp.write((uint8_t *)&pkt, headerSize + pkt.len);
       udp.endPacket();
 
-      // 2. Redundancia experta para paquetes de audio
-      if (pkt.type == AUDIO_PACKET) {
-        // Pequeña pausa (1 tick = ~1ms) cediendo la CPU.
-        // Esto separa temporalmente los paquetes físicos en el aire,
-        // asegurando que una sola ráfaga de ruido WiFi no destruya ambas copias.
+      // 2. v5.2: Optional FEC redundancy for audio (configurable via WebServer/Serial) + SYNC_PULSE
+      if ((udp_fec_enabled && pkt.type == AUDIO_PACKET) || pkt.type == SYNC_PULSE) {
         vTaskDelay(pdMS_TO_TICKS(1));
-
-        // Transmisión secundaria (respaldo)
+        if (pkt.type == SYNC_PULSE) {
+          pkt.timestamp = micros();
+        }
         udp.beginPacket(multicast_ip, stream_port);
         udp.write((uint8_t *)&pkt, headerSize + pkt.len);
         udp.endPacket();
@@ -533,7 +674,7 @@ void tcp_acceptor_task(void *pv) {
     WiFiClient cli = audioServer.available();
     if (cli) {
       cli.setNoDelay(true);
-      cli.setTimeout(200);
+      cli.setTimeout(25); // v5.2: Fast 25ms timeout so one slow slave never stalls another slave
       xSemaphoreTake(clientsLock, portMAX_DELAY);
       for (int i = 0; i < MAX_TCP_CLIENTS; i++) {
         if (!audioClients[i] || !audioClients[i]->connected()) {
@@ -542,13 +683,16 @@ void tcp_acceptor_task(void *pv) {
             delete audioClients[i];
           }
           audioClients[i] = new WiFiClient(cli);
-          Serial.printf("TCP: Client slot %d\n", i);
+          client_failures[i] = 0;
+          lastStationAssocTime = 0; // Handshake complete, allow audio immediately
+          lastSync = 0;             // Force immediate SYNC_PULSE for the new client
+          Serial.printf("TCP: Client connected on slot %d\n", i);
           break;
         }
       }
       xSemaphoreGive(clientsLock);
     }
-    vTaskDelay(100);
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
 
@@ -557,10 +701,15 @@ void tcp_broadcast_task(void *pv) {
   const size_t headerSize = offsetof(NetworkPacket, data);
   while (true) {
     if (xQueueReceive(sbc_packet_queue, &pkt, portMAX_DELAY) == pdPASS) {
+      if (isSwitching) continue;
       xSemaphoreTake(clientsLock, portMAX_DELAY);
       size_t packetSize = headerSize + pkt.len;
       for (int i = 0; i < MAX_TCP_CLIENTS; i++) {
         if (audioClients[i] && audioClients[i]->connected()) {
+          // v5.2: Stamp exact microsecond per client on SYNC_PULSE so Slave 2 doesn't inherit Slave 1's TX delay
+          if (pkt.type == SYNC_PULSE) {
+            pkt.timestamp = micros();
+          }
           size_t written = audioClients[i]->write((uint8_t *)&pkt, packetSize);
           if (written < packetSize) {
             client_failures[i]++;
@@ -574,8 +723,6 @@ void tcp_broadcast_task(void *pv) {
               client_failures[i] = 0;
             }
           } else {
-            if (client_failures[i] > 0)
-              client_failures[i] = 0; // Reset
             client_failures[i] = 0;
           }
         }
@@ -599,22 +746,36 @@ void saveConfig() {
   preferences.putUChar("volume", system_volume);
   preferences.putUChar("drop_thresh", tcp_drop_threshold);
   preferences.putUChar("codec", (uint8_t)currentCodec);
+  preferences.putUChar("bitpool", sbc_bitpool);
+  preferences.putBool("fec", udp_fec_enabled);
   preferences.end();
 }
 
 void loadConfig() {
   preferences.begin("slaves_v3", true);
   configured_slave_count = preferences.getInt("count", 0);
+  if (configured_slave_count < 0 || configured_slave_count > MAX_SLAVES)
+    configured_slave_count = 0;
   currentMode = (StreamMode)preferences.getUChar("mode", (uint8_t)MODE_TCP);
-  playout_delay_udp = preferences.getUShort("delay_udp", 30); // Updated default to 30ms for low latency
-  playout_delay_tcp = preferences.getUShort("delay_tcp", 300);
+  playout_delay_udp = preferences.getUShort("delay_udp", 30);
+  playout_delay_tcp = preferences.getUShort("delay_tcp", 500); // v5.1: Default 500ms for Modo Música
   system_volume = preferences.getUChar("volume", 80);
   tcp_drop_threshold =
       preferences.getUChar("drop_thresh", DEFAULT_DROP_THRESHOLD);
-  currentCodec = (AudioCodecType)preferences.getUChar("codec", (uint8_t)CODEC_SBC);
-  if (configured_slave_count > 0)
+  currentCodec = (AudioCodecType)preferences.getUChar("codec", (uint8_t)CODEC_APTX); // v5.1: Default aptX
+  sbc_bitpool = preferences.getUChar("bitpool", DEFAULT_SBC_BITPOOL);
+  if (sbc_bitpool < 24 || sbc_bitpool > 64)
+    sbc_bitpool = DEFAULT_SBC_BITPOOL;
+  udp_fec_enabled = preferences.getBool("fec", false);
+  if (configured_slave_count > 0) {
     preferences.getBytes("config", configured_slaves,
                          sizeof(configured_slaves));
+    // v4.4: Clear runtime timestamps so slaves start as offline after Master reboot
+    for (int i = 0; i < configured_slave_count; i++) {
+      configured_slaves[i].last_seen = 0;
+      configured_slaves[i].last_config_sent_time = 0;
+    }
+  }
   preferences.end();
 }
 
@@ -655,14 +816,19 @@ void loadWiFiConfig() {
   preferences.begin("wifi_cfg", true);
   String s = preferences.getString("ap_ssid", DEFAULT_AP_SSID);
   strncpy(ap_ssid, s.c_str(), 31);
+  ap_ssid[31] = 0;
   s = preferences.getString("ap_pass", DEFAULT_AP_PASSWORD);
   strncpy(ap_password, s.c_str(), 31);
+  ap_password[31] = 0;
   s = preferences.getString("home_ssid", "");
   strncpy(home_ssid, s.c_str(), 31);
+  home_ssid[31] = 0;
   s = preferences.getString("home_pass", "");
   strncpy(home_password, s.c_str(), 31);
+  home_password[31] = 0;
+  // v5.1: Default WiFi mode is STA (Modo Música); setupWiFi() safely falls back to AP if home_ssid is empty
   wifiOpMode =
-      (WiFiOpMode)preferences.getUChar("wifi_mode", (uint8_t)WIFI_OP_AP);
+      (WiFiOpMode)preferences.getUChar("wifi_mode", (uint8_t)WIFI_OP_STA);
   wifi_channel = preferences.getInt("channel", DEFAULT_AP_CHANNEL);
   preferences.end();
 }
@@ -683,13 +849,11 @@ void sendConfigToSlave(int idx, bool force) {
       (millis() - configured_slaves[idx].last_config_sent_time > 10000)) {
     SlaveConfigPacket p = {
         (uint8_t)configured_slaves[idx].role, configured_slaves[idx].delay_ms,
-        (uint8_t)currentMode, force ? (uint8_t)1 : (uint8_t)0, currentCodec};
+        (uint8_t)currentMode, isSwitching ? (uint8_t)1 : (uint8_t)0,
+        currentCodec, (uint8_t)wifiOpMode, sbc_bitpool};
     WiFiUDP udp;
-    udp.beginPacket(IPAddress(configured_slaves[idx].ip_addr), config_port);
-    udp.write((uint8_t *)&p, sizeof(p));
-    udp.endPacket();
-    if (force || isSwitching) {
-      udp.beginPacket(multicast_ip, config_port);
+    if (configured_slaves[idx].ip_addr != 0) {
+      udp.beginPacket(IPAddress(configured_slaves[idx].ip_addr), config_port);
       udp.write((uint8_t *)&p, sizeof(p));
       udp.endPacket();
     }
@@ -773,26 +937,107 @@ void sendWiFiCredsToIP(uint32_t ip) {
                 IPAddress(ip).toString().c_str());
 }
 
+// v4.4: Remote reboot of slaves ONLY (the master keeps running).
+// idx = -1 -> all slaves; otherwise only configured_slaves[idx].
+// Returns the number of slaves targeted.
+int sendRebootToSlaves(int idx) {
+  SlaveRebootPacket pkt;
+  memset(&pkt, 0, sizeof(pkt));
+  pkt.packet_type = CFG_SLAVE_REBOOT;
+  pkt.magic = SLAVE_REBOOT_MAGIC;
+
+  uint32_t ips[MAX_SLAVES];
+  int n = 0, targets = 0;
+  xSemaphoreTake(slaveLock, portMAX_DELAY);
+  if (idx < 0) {
+    memset(pkt.target_mac, 0xFF, 6);
+    targets = configured_slave_count;
+  } else if (idx < configured_slave_count) {
+    memcpy(pkt.target_mac, configured_slaves[idx].mac, 6);
+    targets = 1;
+  }
+  for (int i = 0; i < configured_slave_count; i++) {
+    if (idx >= 0 && i != idx)
+      continue;
+    if (configured_slaves[i].ip_addr != 0)
+      ips[n++] = configured_slaves[i].ip_addr;
+  }
+  xSemaphoreGive(slaveLock);
+  if (targets == 0)
+    return 0;
+
+  // Multicast + unicast, repeated 3x (UDP has no delivery guarantee).
+  WiFiUDP udp;
+  for (int rep = 0; rep < 3; rep++) {
+    udp.beginPacket(multicast_ip, config_port);
+    udp.write((uint8_t *)&pkt, sizeof(pkt));
+    udp.endPacket();
+    for (int i = 0; i < n; i++) {
+      udp.beginPacket(IPAddress(ips[i]), config_port);
+      udp.write((uint8_t *)&pkt, sizeof(pkt));
+      udp.endPacket();
+    }
+    delay(30);
+  }
+  Serial.printf("Reboot command sent to %d slave(s).\n", targets);
+  return targets;
+}
+
 bool setupWiFi() {
   if (wifiOpMode == WIFI_OP_STA && strlen(home_ssid) > 0) {
-    Serial.printf("Connecting to Home WiFi: %s\n", home_ssid);
+    Serial.printf("Connecting to Home WiFi (STA persistent mode): %s\n", home_ssid);
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.persistent(false);
     WiFi.begin(home_ssid, home_password);
+
     int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    while (WiFi.status() != WL_CONNECTED) {
       delay(500);
       Serial.print(".");
       attempts++;
+
+      // Allow Serial commands while waiting for router (e.g., after power outage)
+      if (Serial.available()) {
+        String s = Serial.readStringUntil('\n');
+        s.trim();
+        if (s.length())
+          parseCommand(s);
+      }
+
+      // Allow holding BOOT button (3s) to force switch back to AP mode if router is permanently gone
+      if (digitalRead(BUTTON_PIN) == LOW) {
+        unsigned long pressStart = millis();
+        while (digitalRead(BUTTON_PIN) == LOW) {
+          if (millis() - pressStart > 3000) {
+            Serial.println("\nButton held 3s! Switching to AP mode...");
+            wifiOpMode = WIFI_OP_AP;
+            saveWiFiConfig();
+            delay(500);
+            ESP.restart();
+          }
+          delay(20);
+        }
+      }
+
+      // Re-trigger WiFi.begin every 15 seconds if router is still booting up
+      if (attempts % 30 == 0) {
+        Serial.printf("\nStill waiting for Home WiFi '%s' (hold BOOT 3s or send 'set_wifi_mode,ap' to switch to AP)...\n", home_ssid);
+        WiFi.disconnect();
+        delay(100);
+        WiFi.begin(home_ssid, home_password);
+      }
     }
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf("\nConnected! IP: %s\n", WiFi.localIP().toString().c_str());
-      esp_wifi_set_ps(WIFI_PS_NONE);
-      return true;
-    }
-    Serial.println("\nFailed! Falling back to AP mode.");
-    // Forzar broadcast antes de que las tareas lo hagan
-    broadcastWiFiCreds();
-    lastHeartbeat = millis();
+
+    Serial.printf("\nConnected! IP: %s\n", WiFi.localIP().toString().c_str());
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    return true;
+  }
+
+  // If wifiOpMode was STA but home_ssid is empty, ensure wifiOpMode is consistent with AP
+  if (wifiOpMode == WIFI_OP_STA) {
+    wifiFallbackActive = true;
+    wifiOpMode = WIFI_OP_AP;
   }
 
   int targetChannel = wifi_channel;
@@ -809,8 +1054,44 @@ bool setupWiFi() {
 }
 
 // =================================================================================
-// 8. SERIAL INTERFACE
+// 8. PROFILES & SERIAL INTERFACE
 // =================================================================================
+
+void applyProfile(bool musicMode) {
+  isSwitching = true;
+  switchingStartTime = millis();
+  ackMask = 0;
+
+  if (musicMode) {
+    currentMode = MODE_TCP;
+    currentCodec = CODEC_APTX;
+    playout_delay_tcp = 500;
+    if (strlen(home_ssid) > 0) {
+      wifiOpMode = WIFI_OP_STA;
+      wifiFallbackActive = false;
+    } else {
+      wifiOpMode = WIFI_OP_AP;
+      wifiFallbackActive = true;
+    }
+    Serial.printf("\n>>> Activating MODO MUSICA (TCP | aptX | %s | 500ms) <<<\n",
+                  wifiOpMode == WIFI_OP_STA ? "STA" : "AP-Fallback");
+  } else {
+    currentMode = MODE_UDP;
+    currentCodec = CODEC_SBC;
+    sbc_bitpool = DEFAULT_SBC_BITPOOL; // 42 (~264 kbps)
+    playout_delay_udp = 30;
+    wifiOpMode = WIFI_OP_AP;
+    wifiFallbackActive = false;
+    Serial.printf("\n>>> Activating MODO VIDEO (UDP | SBC-XQ Bitpool %d | AP | 30ms) <<<\n",
+                  sbc_bitpool);
+  }
+
+  saveConfig();
+  saveWiFiConfig();
+  pendingWiFiCredsBroadcast = true;
+  broadcastWiFiCreds();
+  broadcastSystemHeartbeat();
+}
 
 void parseCommand(String input) {
   int comma = input.indexOf(',');
@@ -820,12 +1101,19 @@ void parseCommand(String input) {
   args.trim();
 
   if (cmd.equalsIgnoreCase("list") || cmd.equalsIgnoreCase("status")) {
-    Serial.println("\n--- System Status ---");
-    Serial.printf("Protocol: %s | Codec: SBC | WiFi Mode: %s\n",
+    Serial.println("\n--- System Status (v5.2) ---");
+    bool realAp = (WiFi.getMode() & WIFI_AP) != 0;
+    bool isMusic = (currentMode == MODE_TCP && currentCodec == CODEC_APTX);
+    bool isVideo = (currentMode == MODE_UDP && currentCodec == CODEC_SBC && realAp);
+    Serial.printf("Profile: %s\n", isMusic ? "MODO MUSICA" : (isVideo ? "MODO VIDEO" : "CUSTOM"));
+    Serial.printf("Protocol: %s (FEC: %s) | Codec: %s (SBC Bitpool: %d) | WiFi Mode: %s\n",
                   currentMode == MODE_TCP ? "TCP" : "UDP",
-                  wifiOpMode == WIFI_OP_AP ? "AP" : "STA");
+                  udp_fec_enabled ? "ON" : "OFF",
+                  currentCodec == CODEC_APTX ? "aptX" : "SBC-XQ",
+                  sbc_bitpool,
+                  realAp ? "AP" : "STA");
     Serial.printf("AP SSID: %s | Home SSID: %s\n", ap_ssid, home_ssid);
-    if (wifiOpMode == WIFI_OP_STA)
+    if (!realAp)
       Serial.printf("IP: %s\n", WiFi.localIP().toString().c_str());
     else
       Serial.printf("AP IP: %s\n", WiFi.softAPIP().toString().c_str());
@@ -839,6 +1127,31 @@ void parseCommand(String input) {
                     roleToString(configured_slaves[i].role),
                     configured_slaves[i].delay_ms);
     }
+  } else if (cmd.equalsIgnoreCase("set_profile")) {
+    if (args.equalsIgnoreCase("music") || args.equalsIgnoreCase("musica")) {
+      applyProfile(true);
+    } else if (args.equalsIgnoreCase("video")) {
+      applyProfile(false);
+    } else {
+      Serial.println("Usage: set_profile,<music|video>");
+    }
+  } else if (cmd.equalsIgnoreCase("set_bitpool")) {
+    int bp = args.toInt();
+    if (bp < 24 || bp > 64) {
+      Serial.println("Invalid bitpool (use 24-64, e.g. 32, 42, 53, 64).");
+      return;
+    }
+    sbc_bitpool = (uint8_t)bp;
+    saveConfig();
+    if (currentCodec == CODEC_SBC) {
+      codecReloadRequested = true;
+    }
+    broadcastSystemHeartbeat();
+    Serial.printf("SBC-XQ Bitpool set to %d\n", sbc_bitpool);
+  } else if (cmd.equalsIgnoreCase("set_fec")) {
+    udp_fec_enabled = args.equalsIgnoreCase("on") || args.equalsIgnoreCase("1") || args.equalsIgnoreCase("true");
+    saveConfig();
+    Serial.printf("UDP FEC Redundancy: %s\n", udp_fec_enabled ? "ON" : "OFF");
   } else if (cmd.equalsIgnoreCase("set_mode")) {
     StreamMode m = args.equalsIgnoreCase("udp") ? MODE_UDP : MODE_TCP;
     if (m == currentMode)
@@ -846,32 +1159,41 @@ void parseCommand(String input) {
     else {
       isSwitching = true;
       switchingStartTime = millis();
-      currentMode = m;
       ackMask = 0;
+      currentMode = m;
+      saveConfig();
+      broadcastSystemHeartbeat();
       Serial.println("Switching protocol...");
     }
   } else if (cmd.equalsIgnoreCase("set_codec")) {
-    Serial.println("Only SBC codec is supported on this hardware for stability.");
+    AudioCodecType c = args.equalsIgnoreCase("aptx") ? CODEC_APTX : CODEC_SBC;
+    if (c == currentCodec)
+      Serial.println("Already using that codec.");
+    else {
+      isSwitching = true;
+      switchingStartTime = millis();
+      ackMask = 0;
+      currentCodec = c;
+      saveConfig();
+      broadcastSystemHeartbeat();
+      Serial.printf("Switching codec to %s...\n", c == CODEC_APTX ? "aptX" : "SBC-XQ");
+    }
   } else if (cmd.equalsIgnoreCase("set_wifi_mode")) {
     WiFiOpMode m = args.equalsIgnoreCase("sta") ? WIFI_OP_STA : WIFI_OP_AP;
     if (m == WIFI_OP_STA && strlen(home_ssid) == 0) {
       Serial.println("ERROR: No home WiFi configured!");
       return;
     }
+    isSwitching = true;
+    switchingStartTime = millis();
+    ackMask = 0;
     wifiOpMode = m;
+    wifiFallbackActive = false;
     saveWiFiConfig();
-
-    // IMPORTANTE: Enviar a los esclavos inmediatamente antes de reiniciar
-    Serial.println("Broadcasting new WiFi mode to slaves...");
-    for (int i = 0; i < 3; i++) { // Enviar 3 veces para asegurar recepción
-      broadcastWiFiCreds();
-      delay(200);
-    }
-
-    Serial.printf("WiFi mode set to %s. Restarting in 2s...\n",
-                  m == WIFI_OP_AP ? "AP" : "STA");
-    delay(2000);
-    ESP.restart();
+    pendingWiFiCredsBroadcast = true;
+    broadcastWiFiCreds();
+    broadcastSystemHeartbeat();
+    Serial.printf("Switching WiFi mode to %s...\n", m == WIFI_OP_AP ? "AP" : "STA");
   } else if (cmd.equalsIgnoreCase("set_home_wifi")) {
     int c2 = args.indexOf(',');
     if (c2 == -1) {
@@ -882,8 +1204,16 @@ void parseCommand(String input) {
     String pass = args.substring(c2 + 1);
     ssid.trim();
     pass.trim();
+    if (ssid.length() == 0 || ssid.length() > 31) {
+      Serial.println("Invalid SSID (1-31 chars).");
+      return;
+    }
     strncpy(home_ssid, ssid.c_str(), 31);
-    strncpy(home_password, pass.c_str(), 31);
+    home_ssid[31] = 0;
+    if (pass.length() > 0) {
+      strncpy(home_password, pass.c_str(), 31);
+      home_password[31] = 0;
+    }
     saveWiFiConfig();
     broadcastWiFiCreds(); // Enviar credenciales inmediatamente
     Serial.printf("Home WiFi set and broadcasted: %s\n", home_ssid);
@@ -895,15 +1225,30 @@ void parseCommand(String input) {
     }
     String ssid = args.substring(0, c2);
     String pass = args.substring(c2 + 1);
+    ssid.trim();
+    pass.trim();
+    if (ssid.length() == 0 || ssid.length() > 31) {
+      Serial.println("Invalid AP SSID (1-31 chars).");
+      return;
+    }
+    if (pass.length() > 0 && (pass.length() < 8 || pass.length() > 31)) {
+      Serial.println("Invalid AP password (must be 8-31 chars, or empty to keep current).");
+      return;
+    }
     strncpy(ap_ssid, ssid.c_str(), 31);
-    strncpy(ap_password, pass.c_str(), 31);
+    ap_ssid[31] = 0;
+    if (pass.length() >= 8) {
+      strncpy(ap_password, pass.c_str(), 31);
+      ap_password[31] = 0;
+    }
     saveWiFiConfig();
+    broadcastWiFiCreds();
     pendingWiFiCredsBroadcast = true;
-    Serial.printf("AP WiFi set: %s\n", ap_ssid);
+    Serial.printf("AP WiFi set and broadcasted: %s\n", ap_ssid);
   } else if (cmd.equalsIgnoreCase("set_role")) {
     int c2 = args.indexOf(',');
     if (c2 == -1) {
-      Serial.println("Usage: set_role,<id>,<left|right|stereo>");
+      Serial.println("Usage: set_role,<id>,<left|right|stereo|unassigned>");
       return;
     }
     String id = args.substring(0, c2);
@@ -913,13 +1258,16 @@ void parseCommand(String input) {
       idx = id.toInt() - 1;
     if (idx >= 0 && idx < configured_slave_count) {
       SlaveRole r = ROLE_UNASSIGNED;
+      bool valid = true;
       if (r_s.equalsIgnoreCase("left"))
         r = ROLE_LEFT;
       else if (r_s.equalsIgnoreCase("right"))
         r = ROLE_RIGHT;
       else if (r_s.equalsIgnoreCase("stereo"))
         r = ROLE_STEREO;
-      if (r != ROLE_UNASSIGNED) {
+      else if (!r_s.equalsIgnoreCase("unassigned"))
+        valid = false;
+      if (valid) {
         configured_slaves[idx].role = r;
         saveConfig();
         sendConfigToSlave(idx, true);
@@ -927,6 +1275,42 @@ void parseCommand(String input) {
       }
     } else
       Serial.println("Slave not found.");
+  } else if (cmd.equalsIgnoreCase("set_name")) {
+    // v4.4: Was missing - web bulk_update already called it.
+    int c2 = args.indexOf(',');
+    if (c2 == -1) {
+      Serial.println("Usage: set_name,<id>,<name>");
+      return;
+    }
+    String id = args.substring(0, c2);
+    String nm = args.substring(c2 + 1);
+    nm.trim();
+    int idx = findSlave(id);
+    if (idx == -1 && id.toInt() > 0)
+      idx = id.toInt() - 1;
+    if (idx >= 0 && idx < configured_slave_count && nm.length() > 0) {
+      strncpy(configured_slaves[idx].name, nm.c_str(),
+              sizeof(configured_slaves[idx].name) - 1);
+      configured_slaves[idx].name[sizeof(configured_slaves[idx].name) - 1] = 0;
+      saveConfig();
+      Serial.println("Name set.");
+    } else
+      Serial.println("Slave not found or empty name.");
+  } else if (cmd.equalsIgnoreCase("reboot_slaves")) {
+    // v4.4: reboot_slaves        -> reboot ALL slaves (master keeps running)
+    //       reboot_slaves,<id>   -> reboot one slave (index, name or MAC)
+    int idx = -1;
+    if (args.length() > 0) {
+      idx = findSlave(args);
+      if (idx == -1 && args.toInt() > 0)
+        idx = args.toInt() - 1;
+      if (idx < 0 || idx >= configured_slave_count) {
+        Serial.println("Slave not found.");
+        return;
+      }
+    }
+    if (sendRebootToSlaves(idx) == 0)
+      Serial.println("No slaves registered.");
   } else if (cmd.equalsIgnoreCase("set_delay")) {
     int c2 = args.indexOf(',');
     if (c2 == -1) {
@@ -935,11 +1319,13 @@ void parseCommand(String input) {
     }
     String id = args.substring(0, c2);
     int d = args.substring(c2 + 1).toInt();
+    if (d < 0) d = 0;
+    if (d > 5000) d = 5000;
     int idx = findSlave(id);
     if (idx == -1 && id.toInt() > 0)
       idx = id.toInt() - 1;
     if (idx >= 0 && idx < configured_slave_count) {
-      configured_slaves[idx].delay_ms = d;
+      configured_slaves[idx].delay_ms = (uint16_t)d;
       saveConfig();
       sendConfigToSlave(idx, true);
       Serial.println("Delay set.");
@@ -977,10 +1363,16 @@ void parseCommand(String input) {
     }
     String mode = args.substring(0, c2);
     int val = args.substring(c2 + 1).toInt();
+    if (val < 0) val = 0;
+    if (val > 5000) val = 5000;
     if (mode.equalsIgnoreCase("udp"))
-      playout_delay_udp = val;
+      playout_delay_udp = (uint16_t)val;
     else if (mode.equalsIgnoreCase("tcp"))
-      playout_delay_tcp = val;
+      playout_delay_tcp = (uint16_t)val;
+    else {
+      Serial.println("Invalid mode (use udp or tcp).");
+      return;
+    }
     saveConfig();
     Serial.printf("System delay (%s) set to %dms\n", mode.c_str(), val);
   } else if (cmd.equalsIgnoreCase("set_eq")) {
@@ -1030,188 +1422,64 @@ int findSlave(String id) {
 }
 
 void printHelp() {
-  Serial.println("\n--- SonicStream v4.3 Help ---");
-  Serial.println("status              - System status");
-  Serial.println("set_mode,<udp|tcp>  - Switch protocol");
-  Serial.println("set_wifi_mode,<ap|sta> - Switch WiFi mode");
+  Serial.println("\n--- SonicStream v5.2 Help ---");
+  Serial.println("status                  - System status");
+  Serial.println("set_profile,<music|video> - Switch preset (Modo Musica / Modo Video)");
+  Serial.println("set_bitpool,<32|42|53|64> - Set SBC-XQ bitpool on the fly");
+  Serial.println("set_fec,<on|off>        - Toggle UDP FEC packet redundancy");
+  Serial.println("set_mode,<udp|tcp>      - Switch protocol");
+  Serial.println("set_codec,<sbc|aptx>    - Switch audio codec (SBC-XQ or aptX)");
+  Serial.println("set_wifi_mode,<ap|sta>  - Switch WiFi mode");
   Serial.println("set_home_wifi,<ssid>,<pass> - Set home WiFi");
   Serial.println("set_ap_wifi,<ssid>,<pass>   - Set AP WiFi");
-  Serial.println("broadcast_wifi      - Send creds to slaves");
-  Serial.println("set_role,<#>,<role> - Set slave role");
-  Serial.println("set_delay,<#>,<ms>  - Set slave delay");
-  Serial.println("set_volume,<0-100>   - Set global volume");
+  Serial.println("broadcast_wifi          - Send creds to slaves");
+  Serial.println("set_role,<#>,<role>     - Set slave role");
+  Serial.println("set_delay,<#>,<ms>      - Set slave delay");
+  Serial.println("set_name,<#>,<name>     - Rename slave");
+  Serial.println("reboot_slaves[,<#>]     - Reboot all slaves (or one). Master keeps running");
+  Serial.println("set_volume,<0-100>      - Set global volume");
   Serial.println("set_system_delay,<udp|tcp>,<ms> - Set global playout delay");
-  Serial.println("set_eq,<band>,<dB>       - Set EQ band gain (band 1-5, dB -12 to 12)");
-  Serial.println("eq_on / eq_off           - Enable/disable EQ");
-  Serial.println("eq_status                - Show EQ settings");
-  Serial.println("save / clear        - NVS Management");
+  Serial.println("set_eq,<band>,<dB>      - Set EQ band gain (band 1-5, dB -12 to 12)");
+  Serial.println("eq_on / eq_off          - Enable/disable EQ");
+  Serial.println("eq_status               - Show EQ settings");
+  Serial.println("save / clear            - NVS Management");
 }
 
 // =================================================================================
 // 9. WEB SERVER
 // =================================================================================
 
-const char *index_html = R"rawliteral(
-<!DOCTYPE HTML><html>
-<head>
-  <title>SonicStream v4.3</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>
-    * { box-sizing: border-box; }
-    body { font-family: Arial, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 15px; }
-    .container { max-width: 800px; margin: 0 auto; }
-    h1,h2 { color: #bb86fc; text-align: center; margin-top: 5px; }
-    .card { background: #1e1e1e; padding: 20px; margin-bottom: 20px; border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.5); width: 100%; }
-    .btn { background: #bb86fc; color: #000; padding: 10px 18px; border: none; border-radius: 5px; cursor: pointer; margin: 5px 3px; font-weight: bold; }
-    .btn:hover { background: #9965f4; }
-    .btn-teal { background: #03dac6; }
-    input[type=text], input[type=password], input[type=number], select {
-      padding: 8px; border-radius: 5px; border: 1px solid #333; background: #2c2c2c; color: #fff; margin: 5px 0; width: 100%; display: block;
-    }
-    .table-container { width: 100%; overflow-x: auto; margin-top: 10px; }
-    table { width: 100%; border-collapse: collapse; min-width: 450px; }
-    th,td { padding: 8px 6px; text-align: left; border-bottom: 1px solid #333; vertical-align: middle; }
-    th { color: #03dac6; }
-    td input, td select { margin: 0; display: inline-block; width: 100%; }
-    .status { color: #03dac6; font-weight: bold; }
-  </style>
-</head>
-<body>
-  <div class="container">
-  <h1>SonicStream v4.3</h1>
-  <div class="card">
-    <h2>System Status</h2>
-    <p>Protocol: <span class="status" id="protocol">---</span> | Codec: <span class="status" id="codec">SBC</span> | WiFi Mode: <span class="status" id="wifiMode">---</span></p>
-    <p>Volume: <span class="status" id="volVal">80</span>%</p>
-    <input type="range" id="volSlider" min="0" max="100" value="80" style="width:100%" onchange="setVolume(this.value)">
-    <p>IP: <span class="status" id="ipAddr">---</span></p>
-    <button class="btn btn-teal" onclick="setMode('udp')">UDP Mode</button>
-    <button class="btn btn-teal" onclick="setMode('tcp')">TCP Mode</button>
-    <button class="btn" onclick="setWifiMode('ap')">AP Mode</button>
-    <button class="btn" onclick="setWifiMode('sta')">STA Mode</button>
-    <div style="margin-top:15px; border-top: 1px solid #333; padding-top:10px;">
-      <p><strong>System Playout Delays:</strong></p>
-      <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-        <span style="min-width:110px;">UDP Delay (ms):</span>
-        <input type="number" id="playoutUdp" style="width:90px; margin:0;">
-        <button class="btn btn-teal" onclick="setSystemDelay('udp')">Set UDP</button>
-      </div>
-      <div style="display:flex; align-items:center; gap:8px;">
-        <span style="min-width:110px;">TCP Delay (ms):</span>
-        <input type="number" id="playoutTcp" style="width:90px; margin:0;">
-        <button class="btn btn-teal" onclick="setSystemDelay('tcp')">Set TCP</button>
-      </div>
-    </div>
-  </div>
-  <div class="card">
-    <h2>WiFi Configuration</h2>
-    <p><strong>AP Settings:</strong></p>
-    <input id="apSsid" placeholder="AP SSID">
-    <input id="apPass" type="password" placeholder="AP Password">
-    <button class="btn" onclick="saveAP()">Save AP</button>
-    <p style="margin-top:15px;"><strong>Home WiFi:</strong></p>
-    <input id="homeSsid" placeholder="Home SSID">
-    <input id="homePass" type="password" placeholder="Home Password">
-    <button class="btn" onclick="saveHome()">Save Home WiFi</button>
-    <button class="btn btn-teal" onclick="broadcastWifi()">Broadcast to Slaves</button>
-  </div>
-  <div class="card">
-    <h2>Slaves</h2>
-    <button class="btn" onclick="fetchSlaves()">Refresh</button>
-    <div class="table-container">
-      <table id="slaveTable"><thead><tr><th>Status</th><th>Name</th><th>MAC</th><th>Role</th><th>Delay</th></tr></thead><tbody></tbody></table>
-    </div>
-    <button class="btn btn-teal" style="width:100%;margin-top:15px" onclick="saveSlaves()">SAVE ALL</button>
-  </div>
-  <div class="card">
-    <h2>Equalizer (5 Band)</h2>
-    <p>EQ: <span class="status" id="eqStatus">OFF</span>
-       <button class="btn btn-teal" onclick="toggleEQ(true)">ON</button>
-       <button class="btn" onclick="toggleEQ(false)">OFF</button></p>
-    <table style="width:100%">
-      <tr><td>60Hz</td><td><input type="range" id="eq0" min="-12" max="12" value="0" step="1" oninput="eqLabel(0)" onchange="setEQ(0)"></td><td id="eq0v">0dB</td></tr>
-      <tr><td>230Hz</td><td><input type="range" id="eq1" min="-12" max="12" value="0" step="1" oninput="eqLabel(1)" onchange="setEQ(1)"></td><td id="eq1v">0dB</td></tr>
-      <tr><td>910Hz</td><td><input type="range" id="eq2" min="-12" max="12" value="0" step="1" oninput="eqLabel(2)" onchange="setEQ(2)"></td><td id="eq2v">0dB</td></tr>
-      <tr><td>3.6kHz</td><td><input type="range" id="eq3" min="-12" max="12" value="0" step="1" oninput="eqLabel(3)" onchange="setEQ(3)"></td><td id="eq3v">0dB</td></tr>
-      <tr><td>14kHz</td><td><input type="range" id="eq4" min="-12" max="12" value="0" step="1" oninput="eqLabel(4)" onchange="setEQ(4)"></td><td id="eq4v">0dB</td></tr>
-    </table>
-    <button class="btn" onclick="resetEQ()" style="margin-top:10px">Reset Flat</button>
-  </div>
-  </div>
-<script>
-let slaves=[];
-function api(u,m,b){return fetch(u,{method:m||'GET',headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):null});}
-function fetchInfo(){
-  api('/api/system/info').then(r=>r.json()).then(d=>{
-    document.getElementById('protocol').innerText=d.protocol;
-    document.getElementById('codec').innerText=d.codec;
-    document.getElementById('wifiMode').innerText=d.wifi_mode;
-    document.getElementById('ipAddr').innerText=d.ip;
-    document.getElementById('apSsid').value=d.ap_ssid;
-    document.getElementById('homeSsid').value=d.home_ssid;
-    document.getElementById('playoutUdp').value=d.delay_udp;
-    document.getElementById('playoutTcp').value=d.delay_tcp;
-    document.getElementById('volVal').innerText=d.volume;
-    document.getElementById('volSlider').value=d.volume;
-    document.getElementById('eqStatus').innerText=d.eq_enabled?'ON':'OFF';
-    if(d.eq_gains){for(let i=0;i<5;i++){document.getElementById('eq'+i).value=d.eq_gains[i];eqLabel(i);}}
-  });
-}
-function fetchSlaves(){
-  api('/api/slaves').then(r=>r.json()).then(d=>{
-    slaves=d;
-    let tb=document.querySelector('#slaveTable tbody');tb.innerHTML='';
-    d.forEach(s=>{
-      let dot=s.online?'\u{1F7E2}':'\u{1F534}';
-      tb.innerHTML+=`<tr><td>${dot}</td><td><input value="${s.name}" id="n_${s.mac.replace(/:/g,'')}"></td><td>${s.mac}</td>
-      <td><select id="r_${s.mac.replace(/:/g,'')}"><option value="left" ${s.role==1?'selected':''}>Left</option>
-      <option value="right" ${s.role==2?'selected':''}>Right</option><option value="stereo" ${s.role==3?'selected':''}>Stereo</option>
-      <option value="unassigned" ${s.role==0?'selected':''}>Unassigned</option></select></td>
-      <td><input type="number" value="${s.delay}" id="d_${s.mac.replace(/:/g,'')}" style="width:60px"></td></tr>`;
-    });
-  });
-}
-function setMode(m){if(confirm('Switch protocol?'))api('/api/system/mode?val='+m,'POST').then(()=>alert('Switching...'));}
-function setWifiMode(m){if(confirm('Switch WiFi mode?'))api('/api/wifi/mode?val='+m,'POST').then(()=>alert('Restarting...'));}
-function setVolume(v){
-  document.getElementById('volVal').innerText=v;
-  api('/api/system/volume?val='+v,'POST');
-}
-function setSystemDelay(m){
-  let val = document.getElementById(m=='udp'?'playoutUdp':'playoutTcp').value;
-  api('/api/system/delay?mode='+m+'&val='+val,'POST').then(()=>alert('Delay updated!'));
-}
-function saveAP(){api('/api/wifi/ap','POST',{ssid:document.getElementById('apSsid').value,pass:document.getElementById('apPass').value}).then(()=>alert('Saved!'));}
-function saveHome(){api('/api/wifi/home','POST',{ssid:document.getElementById('homeSsid').value,pass:document.getElementById('homePass').value}).then(()=>alert('Saved!'));}
-function broadcastWifi(){api('/api/wifi/broadcast','POST').then(()=>alert('Broadcast sent!'));}
-function saveSlaves(){
-  let u=slaves.map(s=>({mac:s.mac,name:document.getElementById('n_'+s.mac.replace(/:/g,'')).value,
-    role:document.getElementById('r_'+s.mac.replace(/:/g,'')).value,delay:document.getElementById('d_'+s.mac.replace(/:/g,'')).value}));
-  api('/api/slaves/bulk_update','POST',{slaves:u}).then(()=>{alert('Saved!');fetchSlaves();});
-}
-function eqLabel(b){document.getElementById('eq'+b+'v').innerText=document.getElementById('eq'+b).value+'dB';}
-function setEQ(b){api('/api/eq/set?band='+(b+1)+'&gain='+document.getElementById('eq'+b).value,'POST');}
-function toggleEQ(on){api('/api/eq/toggle?val='+(on?'on':'off'),'POST').then(()=>fetchInfo());}
-function resetEQ(){for(let i=0;i<5;i++){document.getElementById('eq'+i).value=0;eqLabel(i);setEQ(i);}}
-fetchInfo();fetchSlaves();setInterval(fetchSlaves,10000);
-</script>
-</body></html>
-)rawliteral";
+#include "index_html.h"
 
-void handleRoot() { server.send(200, "text/html", index_html); }
+String jsonEscape(const char *s) {
+  String out = "";
+  while (*s) {
+    char c = *s++;
+    if (c == '\"') out += "\\\"";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if ((uint8_t)c >= 0x20) out += c;
+  }
+  return out;
+}
+
+void handleRoot() { server.send_P(200, "text/html; charset=utf-8", index_html); }
 
 void handleSystemInfo() {
+  bool realAp = (WiFi.getMode() & WIFI_AP) != 0;
+  String ipStr = realAp ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
   String json = "{\"protocol\":\"" +
                 String(currentMode == MODE_TCP ? "TCP" : "UDP") + "\",";
-  json += "\"codec\":\"SBC\",";
-  json += "\"wifi_mode\":\"" + String(wifiOpMode == WIFI_OP_AP ? "AP" : "STA") +
-          "\",";
-  json += "\"ip\":\"" +
-          (wifiOpMode == WIFI_OP_AP ? WiFi.softAPIP().toString()
-                                    : WiFi.localIP().toString()) +
-          "\",";
-  json += "\"ap_ssid\":\"" + String(ap_ssid) + "\",";
-  json += "\"home_ssid\":\"" + String(home_ssid) + "\",";
+  json += "\"codec\":\"" + String(currentCodec == CODEC_APTX ? "APTX" : "SBC") + "\",";
+  json += "\"sbc_bitpool\":" + String(sbc_bitpool) + ",";
+  json += "\"fec_enabled\":" + String(udp_fec_enabled ? "true" : "false") + ",";
+  json += "\"wifi_mode\":\"" + String(realAp ? "AP" : "STA") + "\",";
+  json += "\"wifi_fallback\":" + String(wifiFallbackActive ? "true" : "false") + ",";
+  json += "\"ip\":\"" + ipStr + "\",";
+  json += "\"ap_ssid\":\"" + jsonEscape(ap_ssid) + "\",";
+  json += "\"home_ssid\":\"" + jsonEscape(home_ssid) + "\",";
   json += "\"delay_udp\":" + String(playout_delay_udp) + ",";
   json += "\"delay_tcp\":" + String(playout_delay_tcp) + ",";
   json += "\"volume\":" + String(system_volume) + ",";
@@ -1229,10 +1497,12 @@ void handleListSlaves() {
   for (int i = 0; i < configured_slave_count; i++) {
     if (i > 0)
       json += ",";
-    // v4.2: Slave is considered online if seen within last 15 seconds
-    bool online = (now - configured_slaves[i].last_seen < 15000);
-    json += "{\"name\":\"" + String(configured_slaves[i].name) + "\",";
+    // v4.4: Slave is online ONLY if last_seen > 0 and seen within last 15 seconds
+    bool online = (configured_slaves[i].last_seen > 0) &&
+                  (now - configured_slaves[i].last_seen < 15000);
+    json += "{\"name\":\"" + jsonEscape(configured_slaves[i].name) + "\",";
     json += "\"mac\":\"" + macToString(configured_slaves[i].mac) + "\",";
+    json += "\"ip\":\"" + (configured_slaves[i].ip_addr ? IPAddress(configured_slaves[i].ip_addr).toString() : String("")) + "\",";
     json += "\"role\":" + String(configured_slaves[i].role) + ",";
     json += "\"delay\":" + String(configured_slaves[i].delay_ms) + ",";
     json += "\"online\":" + String(online ? "true" : "false") + "}";
@@ -1249,6 +1519,8 @@ void handleBulkUpdate() {
   }
   String body = server.arg("plain");
   int cursor = 0;
+  bool anyUpdated = false;
+  xSemaphoreTake(slaveLock, portMAX_DELAY);
   while ((cursor = body.indexOf("{", cursor)) != -1) {
     int end = body.indexOf("}", cursor);
     if (end == -1)
@@ -1262,21 +1534,67 @@ void handleBulkUpdate() {
       return obj.substring(s, obj.indexOf("\"", s));
     };
     String mac = get("mac");
-    if (mac.length() > 0) {
-      parseCommand("set_name," + mac + "," + get("name"));
-      parseCommand("set_role," + mac + "," + get("role"));
-      parseCommand("set_delay," + mac + "," + get("delay"));
+    int idx = findSlave(mac);
+    if (idx >= 0 && idx < configured_slave_count) {
+      String nm = get("name");
+      nm.trim();
+      if (nm.length() > 0) {
+        strncpy(configured_slaves[idx].name, nm.c_str(),
+                sizeof(configured_slaves[idx].name) - 1);
+        configured_slaves[idx].name[sizeof(configured_slaves[idx].name) - 1] = 0;
+      }
+      String r_s = get("role");
+      if (r_s.equalsIgnoreCase("left"))
+        configured_slaves[idx].role = ROLE_LEFT;
+      else if (r_s.equalsIgnoreCase("right"))
+        configured_slaves[idx].role = ROLE_RIGHT;
+      else if (r_s.equalsIgnoreCase("stereo"))
+        configured_slaves[idx].role = ROLE_STEREO;
+      else if (r_s.equalsIgnoreCase("unassigned"))
+        configured_slaves[idx].role = ROLE_UNASSIGNED;
+
+      int d = get("delay").toInt();
+      if (d < 0) d = 0;
+      if (d > 5000) d = 5000;
+      configured_slaves[idx].delay_ms = (uint16_t)d;
+
+      sendConfigToSlave(idx, true);
+      anyUpdated = true;
     }
     cursor = end + 1;
+  }
+  xSemaphoreGive(slaveLock);
+  // v4.4: Single NVS write for the entire bulk update
+  if (anyUpdated) {
+    saveConfig();
   }
   server.send(200, "text/plain", "OK");
 }
 
 void udp_config_receiver_task(void *pv) {
   WiFiUDP udp;
-  udp.beginMulticast(multicast_ip, config_port);
+  bool mcastJoined = false;
   uint8_t buf[256];
   while (true) {
+    bool wifiOk = (wifiOpMode == WIFI_OP_AP) || (WiFi.status() == WL_CONNECTED);
+    if (!wifiOk) {
+      if (mcastJoined) {
+        udp.stop();
+        mcastJoined = false;
+      }
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+    if (!mcastJoined) {
+      if (udp.beginMulticast(multicast_ip, config_port) || udp.begin(config_port)) {
+        mcastJoined = true;
+        Serial.println("CfgRx: Config port listening.");
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        continue;
+      }
+    }
+
     int ps = udp.parsePacket();
     if (ps > 0 && ps <= sizeof(buf)) {
       udp.read(buf, ps);
@@ -1294,21 +1612,89 @@ void udp_config_receiver_task(void *pv) {
           found = configured_slave_count++;
           memcpy(configured_slaves[found].mac, pkt->mac, 6);
           sprintf(configured_slaves[found].name, "Slave%d", found + 1);
-
-          // MEJORA 1: Enviar credenciales WiFi automáticamente al nuevo esclavo
-          // Solo si estamos en modo AP (para que el esclavo pueda conectarse
-          // luego al Home WiFi) O si el esclavo acaba de aparecer.
           sendWiFiCredsToIP(pkt->ip_addr);
         }
         if (found != -1) {
+          bool wasOffline = (configured_slaves[found].last_seen == 0) ||
+                            (millis() - configured_slaves[found].last_seen > 15000);
           configured_slaves[found].ip_addr = pkt->ip_addr;
           configured_slaves[found].last_seen = millis(); // v4.2: Track liveness
-          if (isSwitching && pkt->ack_mode_change)
-            ackMask |= (1 << found);
+          if (isSwitching && pkt->ack_mode_change) {
+            if (!(ackMask & (1 << found))) {
+              ackMask |= (1 << found);
+              Serial.printf("Switch ACK received from %s\n", configured_slaves[found].name);
+            }
+          } else if (!isSwitching) {
+            // v5.2: Only send config immediately if slave just came online (or every 15s),
+            // slashing redundant UDP control traffic by 85%!
+            if (wasOffline) {
+              sendConfigToSlave(found, true);
+              lastSync = 0;
+              lastStationAssocTime = 0;
+            } else {
+              sendConfigToSlave(found, false);
+            }
+          }
         }
         xSemaphoreGive(slaveLock);
       }
     }
+
+    // v5.2: All control UDP broadcasts run here on Core 0 (never inside sbc_encoder_task on Core 1!)
+    unsigned long now = millis();
+    if (isSwitching) {
+      if (now - lastBcast > 250) {
+        xSemaphoreTake(slaveLock, portMAX_DELAY);
+        for (int i = 0; i < configured_slave_count; i++)
+          sendConfigToSlave(i, true);
+        xSemaphoreGive(slaveLock);
+        broadcastSystemHeartbeat();
+        if (pendingWiFiCredsBroadcast) {
+          broadcastWiFiCreds();
+        }
+        lastBcast = now;
+      }
+
+      uint32_t onlineMask = 0;
+      xSemaphoreTake(slaveLock, portMAX_DELAY);
+      for (int i = 0; i < configured_slave_count; i++) {
+        if (configured_slaves[i].last_seen > 0 &&
+            (now - configured_slaves[i].last_seen < 15000)) {
+          onlineMask |= (1 << i);
+        }
+      }
+      xSemaphoreGive(slaveLock);
+
+      bool allOnlineAcked = (onlineMask > 0) && ((ackMask & onlineMask) == onlineMask);
+      bool anyAcked = (ackMask != 0);
+      bool noSlavesWaitDone = (onlineMask == 0 && !anyAcked && (now - switchingStartTime > 1200));
+      bool timeout = (now - switchingStartTime > 3500);
+      bool minWait = (now - switchingStartTime > 250);
+      if (((allOnlineAcked || (onlineMask == 0 && anyAcked)) && minWait) ||
+          noSlavesWaitDone || timeout) {
+        if (timeout && !anyAcked && onlineMask > 0) {
+          Serial.println("Protocol/Codec switch timeout (proceeding).");
+        } else {
+          Serial.println("Protocol/Codec switch sync complete.");
+        }
+        saveConfig();
+        saveWiFiConfig();
+        delay(300);
+        ESP.restart();
+      }
+    } else {
+      // When in TCP mode with 0 connected clients, broadcast heartbeat every 2.5s so STA slaves immediately learn Master IP
+      unsigned long hbInterval = (currentMode == MODE_TCP && !hasConnectedTcpClient()) ? 2500 : 6000;
+      if (now - lastHeartbeat > hbInterval) {
+        broadcastSystemHeartbeat();
+        if (pendingWiFiCredsBroadcast) {
+          broadcastWiFiCreds();
+          pendingWiFiCredsBroadcast = false;
+        }
+        lastHeartbeat = now;
+      }
+    }
+
     vTaskDelay(10);
   }
 }
@@ -1319,8 +1705,10 @@ void udp_config_receiver_task(void *pv) {
 
 void setup() {
   Serial.begin(115200);
-  delay(2000);
-  Serial.println("\n--- SonicStream Master v4.3 ---");
+  delay(500);
+  Serial.println("\n--- SonicStream Master v5.2 ---");
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   slaveLock = xSemaphoreCreateMutex();
   clientsLock = xSemaphoreCreateMutex();
@@ -1328,14 +1716,18 @@ void setup() {
 
   loadWiFiConfig();
   loadConfig();
-  Serial.printf("Boot: Protocol=%s, WiFi=%s\n",
+  Serial.printf("Boot: Protocol=%s, Codec=%s (Bitpool=%d), WiFi=%s\n",
                 currentMode == MODE_TCP ? "TCP" : "UDP",
+                currentCodec == CODEC_APTX ? "aptX" : "SBC-XQ",
+                sbc_bitpool,
                 wifiOpMode == WIFI_OP_AP ? "AP" : "STA");
 
-  // v4.2: Reduced from 1MB to 64KB (was 99.5% unused).
-  // 64KB = ~360ms of audio at 44.1kHz stereo 16-bit, still 30x more than needed.
-  i2s_input_buffer.buffer = (uint8_t *)ps_malloc(64 * 1024);
-  i2s_input_buffer.capacity = 64 * 1024;
+  // v5.0: Allocate 16KB in fast internal SRAM (10x faster than PSRAM, zero SPI cache contention)
+  i2s_input_buffer.buffer = (uint8_t *)heap_caps_malloc(16 * 1024, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!i2s_input_buffer.buffer) {
+    i2s_input_buffer.buffer = (uint8_t *)ps_malloc(16 * 1024);
+  }
+  i2s_input_buffer.capacity = 16 * 1024;
   i2s_input_buffer.filled = 0;
 
   // v4.2: Initialize 5-Band EQ
@@ -1344,30 +1736,22 @@ void setup() {
 
   setupWiFi();
 
+  // v5.2: 12 descriptors x 128 stereo frames (512 bytes = 2.9ms each, ~35ms total RX DMA)
+  // Exact 1:1 match with PCM_BUFFER_SIZE (512B) for zero-burst frame-aligned I2S reading
   i2s_config_t i2sc = {(i2s_mode_t)(I2S_MODE_SLAVE | I2S_MODE_RX),
                        SAMPLE_RATE,
                        I2S_BITS_PER_SAMPLE_16BIT,
                        I2S_CHANNEL_FMT_RIGHT_LEFT,
                        I2S_COMM_FORMAT_STAND_I2S,
                        ESP_INTR_FLAG_LEVEL1,
-                       6,
-                       256,
+                       12,
+                       128,
                        true, // tx_desc_auto_clear: prevent replaying old buffer
                        false,
                        -1};
   i2s_pin_config_t i2sp = {-1, I2S_BCK_PIN, I2S_WS_PIN, -1, I2S_DATA_PIN};
   i2s_driver_install(I2S_NUM, &i2sc, 0, NULL);
   i2s_set_pin(I2S_NUM, &i2sp);
-
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-
-  // Dynamic Queue Allocation for v3.5
-  // Calculate exact size needed based on current mode
-  size_t payloadSize =
-      (currentMode == MODE_TCP) ? MAX_TCP_PAYLOAD : MAX_UDP_PAYLOAD;
-  // NetworkPacket struct has 'uint8_t data[MAX_PACKET_SIZE]' (1460).
-  // In UDP mode, we only use 300 bytes.
 
   size_t itemSize =
       (currentMode == MODE_TCP)
@@ -1397,21 +1781,47 @@ void setup() {
       delay(1000);
   }
 
-  xTaskCreatePinnedToCore(i2s_reader_task, "Reader", 4096, NULL, 10, NULL, 1);
-  xTaskCreatePinnedToCore(sbc_encoder_task, "Encoder", 32768, NULL, 5, NULL, 1);
+  // v5.2 Core Rebalancing:
+  // Core 1 = 100% Audio (I2S DMA Reader + EQ/Limiter/Codec Encoder)
+  // Core 0 = 100% Network (WiFi MAC + lwIP + UDP/TCP Streaming + Control)
+  xTaskCreatePinnedToCore(i2s_reader_task, "Reader", 4096, NULL, 9, NULL, 1);
+  xTaskCreatePinnedToCore(sbc_encoder_task, "Encoder", 32768, NULL, 5, &encoderTaskHandle, 1);
 
   if (currentMode == MODE_UDP)
-    xTaskCreatePinnedToCore(udp_sender_task, "UDPSend", 4096, NULL, 7, NULL, 0);
+    xTaskCreatePinnedToCore(udp_sender_task, "UDPSend", 4096, NULL, 8, NULL, 0);
   else {
     xTaskCreatePinnedToCore(tcp_acceptor_task, "Accept", 4096, NULL, 6, NULL,
                             0);
-    xTaskCreatePinnedToCore(tcp_broadcast_task, "TCPBcast", 4096, NULL, 7, NULL,
+    xTaskCreatePinnedToCore(tcp_broadcast_task, "TCPBcast", 4096, NULL, 8, NULL,
                             0);
   }
-  xTaskCreate(udp_config_receiver_task, "CfgRx", 4096, NULL, 6, NULL);
+  xTaskCreatePinnedToCore(udp_config_receiver_task, "CfgRx", 4096, NULL, 6, NULL, 0);
 
   server.on("/", handleRoot);
   server.on("/api/system/info", HTTP_GET, handleSystemInfo);
+  server.on("/api/system/profile", HTTP_POST, []() {
+    if (server.hasArg("val")) {
+      String v = server.arg("val");
+      server.send(200, "text/plain", "OK");
+      delay(100);
+      parseCommand("set_profile," + v);
+    } else
+      server.send(400);
+  });
+  server.on("/api/system/bitpool", HTTP_POST, []() {
+    if (server.hasArg("val")) {
+      parseCommand("set_bitpool," + server.arg("val"));
+      server.send(200, "text/plain", "OK");
+    } else
+      server.send(400);
+  });
+  server.on("/api/system/fec", HTTP_POST, []() {
+    if (server.hasArg("val")) {
+      parseCommand("set_fec," + server.arg("val"));
+      server.send(200, "text/plain", "OK");
+    } else
+      server.send(400);
+  });
   server.on("/api/system/drop_threshold", HTTP_POST, []() {
     if (server.hasArg("val")) {
       parseCommand("set_drop_threshold," + server.arg("val"));
@@ -1421,22 +1831,33 @@ void setup() {
   });
   server.on("/api/system/mode", HTTP_POST, []() {
     if (server.hasArg("val")) {
-      parseCommand("set_mode," + server.arg("val"));
-      server.send(200);
+      String v = server.arg("val");
+      server.send(200, "text/plain", "OK");
+      delay(80);
+      parseCommand("set_mode," + v);
     } else
       server.send(400);
   });
   server.on("/api/system/codec", HTTP_POST, []() {
     if (server.hasArg("val")) {
-      parseCommand("set_codec," + server.arg("val"));
-      server.send(200);
+      String v = server.arg("val");
+      server.send(200, "text/plain", "OK");
+      delay(80);
+      parseCommand("set_codec," + v);
     } else
       server.send(400);
   });
   server.on("/api/wifi/mode", HTTP_POST, []() {
     if (server.hasArg("val")) {
+      WiFiOpMode m = server.arg("val").equalsIgnoreCase("sta") ? WIFI_OP_STA : WIFI_OP_AP;
+      if (m == WIFI_OP_STA && strlen(home_ssid) == 0) {
+        server.send(400, "text/plain", "No home WiFi configured");
+        return;
+      }
+      // v4.4: Send HTTP response FIRST so the browser gets confirmation before reboot!
+      server.send(200, "text/plain", "OK");
+      delay(100);
       parseCommand("set_wifi_mode," + server.arg("val"));
-      server.send(200);
     } else
       server.send(400);
   });
@@ -1448,11 +1869,31 @@ void setup() {
       int s2 = b.indexOf("\"pass\":\"") + 8;
       int e2 = b.indexOf("\"", s2);
       if (s1 > 7 && s2 > 7) {
-        strncpy(ap_ssid, b.substring(s1, e1).c_str(), 31);
-        strncpy(ap_password, b.substring(s2, e2).c_str(), 31);
+        String newSsid = b.substring(s1, e1);
+        String newPass = b.substring(s2, e2);
+        newSsid.trim();
+        if (newSsid.length() == 0 || newSsid.length() > 31) {
+          server.send(400, "text/plain", "Invalid SSID");
+          return;
+        }
+        // v4.4: Empty password means "keep existing password" (never leave AP open!).
+        // If provided, must be 8-31 chars.
+        if (newPass.length() > 0 && (newPass.length() < 8 || newPass.length() > 31)) {
+          server.send(400, "text/plain", "Password must be 8-31 chars");
+          return;
+        }
+        strncpy(ap_ssid, newSsid.c_str(), 31);
+        ap_ssid[31] = 0;
+        if (newPass.length() >= 8) {
+          strncpy(ap_password, newPass.c_str(), 31);
+          ap_password[31] = 0;
+        }
         saveWiFiConfig();
+        // v4.4: Notify slaves immediately when AP credentials change
+        broadcastWiFiCreds();
+        pendingWiFiCredsBroadcast = true;
       }
-      server.send(200);
+      server.send(200, "text/plain", "OK");
     } else
       server.send(400);
   });
@@ -1464,12 +1905,24 @@ void setup() {
       int s2 = b.indexOf("\"pass\":\"") + 8;
       int e2 = b.indexOf("\"", s2);
       if (s1 > 7 && s2 > 7) {
-        strncpy(home_ssid, b.substring(s1, e1).c_str(), 31);
-        strncpy(home_password, b.substring(s2, e2).c_str(), 31);
+        String newSsid = b.substring(s1, e1);
+        String newPass = b.substring(s2, e2);
+        newSsid.trim();
+        if (newSsid.length() == 0 || newSsid.length() > 31) {
+          server.send(400, "text/plain", "Invalid SSID");
+          return;
+        }
+        strncpy(home_ssid, newSsid.c_str(), 31);
+        home_ssid[31] = 0;
+        if (newPass.length() > 0) {
+          strncpy(home_password, newPass.c_str(), 31);
+          home_password[31] = 0;
+        }
         saveWiFiConfig();
+        broadcastWiFiCreds();
         pendingWiFiCredsBroadcast = true;
       }
-      server.send(200);
+      server.send(200, "text/plain", "OK");
     } else
       server.send(400);
   });
@@ -1494,6 +1947,19 @@ void setup() {
   });
   server.on("/api/slaves", HTTP_GET, handleListSlaves);
   server.on("/api/slaves/bulk_update", HTTP_POST, handleBulkUpdate);
+  // v4.4: Reboot slaves only. Optional ?mac=XX:XX:XX:XX:XX:XX for a single one.
+  server.on("/api/slaves/reboot", HTTP_POST, []() {
+    int idx = -1;
+    if (server.hasArg("mac") && server.arg("mac").length() > 0) {
+      idx = findSlave(server.arg("mac"));
+      if (idx < 0) {
+        server.send(404, "application/json", "{\"ok\":false,\"error\":\"slave not found\"}");
+        return;
+      }
+    }
+    int n = sendRebootToSlaves(idx);
+    server.send(200, "application/json", "{\"ok\":true,\"targets\":" + String(n) + "}");
+  });
   // v4.2: EQ API
   server.on("/api/eq/set", HTTP_POST, []() {
     if (server.hasArg("band") && server.hasArg("gain")) {
@@ -1518,17 +1984,43 @@ void setup() {
 }
 
 void loop() {
+  static unsigned long lastWifiRetry = 0;
+
+  // v4.4: Runtime STA WiFi watchdog (Option B: persistent Home WiFi reconnect)
+  if (wifiOpMode == WIFI_OP_STA && WiFi.status() != WL_CONNECTED) {
+    if (millis() - lastWifiRetry > 10000) {
+      lastWifiRetry = millis();
+      Serial.printf("WiFi STA disconnected. Reconnecting to '%s'...\n", home_ssid);
+      WiFi.disconnect();
+      WiFi.begin(home_ssid, home_password);
+    }
+  }
+
   if (digitalRead(BUTTON_PIN) == LOW) {
     delay(50);
     if (digitalRead(BUTTON_PIN) == LOW) {
-      currentMode = (currentMode == MODE_UDP) ? MODE_TCP : MODE_UDP;
-      isSwitching = true;
-      switchingStartTime = millis();
-      ackMask = 0;
-      Serial.printf("\n--- Button -> %s ---\n",
-                    currentMode == MODE_TCP ? "TCP" : "UDP");
-      while (digitalRead(BUTTON_PIN) == LOW)
+      unsigned long pressStart = millis();
+      bool heldLong = false;
+      while (digitalRead(BUTTON_PIN) == LOW) {
+        if (millis() - pressStart > 3000) {
+          heldLong = true;
+          break;
+        }
         delay(10);
+      }
+      if (heldLong) {
+        Serial.println("\n--- Button held 3s -> Emergency Reset WiFi Mode to AP ---");
+        wifiOpMode = WIFI_OP_AP;
+        saveWiFiConfig();
+        while (digitalRead(BUTTON_PIN) == LOW)
+          delay(10);
+        delay(500);
+        ESP.restart();
+      } else {
+        // v5.1: Short press toggles between Modo Música and Modo Video
+        bool isCurrentlyVideo = (currentMode == MODE_UDP && currentCodec == CODEC_SBC);
+        applyProfile(isCurrentlyVideo);
+      }
     }
   }
   if (Serial.available()) {

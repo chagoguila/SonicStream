@@ -1,6 +1,6 @@
-# 🎵 SonicStream v4.3 - Multi-Room Wireless Audio Streaming System
+# 🎵 SonicStream v4.4 - Multi-Room Wireless Audio Streaming System
 
-**SonicStream** is an open-source, ultra-low-latency, multi-room wireless audio streaming system built for **ESP32** microcontrollers. It features dual network transport modes (**UDP Multicast** and **TCP**), automatic Wi-Fi provisioning, sub-millisecond clock synchronization across all speakers, an integrated 5-band parametric EQ, DSP soft-knee limiting, and a modern responsive dark-mode Web Dashboard.
+**SonicStream** is an open-source, ultra-low-latency, multi-room wireless audio streaming system built for **ESP32** microcontrollers. It features dual network transport modes (**UDP Multicast** and **TCP**), automatic Wi-Fi provisioning, sub-millisecond clock synchronization across all speakers, an integrated 5-band parametric EQ, DSP soft-knee limiting, remote slave reboot commands, and a modern responsive dark-mode Web Dashboard (PC & Mobile).
 
 ---
 
@@ -16,13 +16,14 @@
   * **SBC (Subband Coding)**: High bitpool (53) compression (~328 kbps) at 44.1 kHz stereo 16-bit.
   * **5-Band Parametric Equalizer**: Custom biquad IIR filters (60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz) with -12dB to +12dB gain control.
   * **Soft-Knee Peak Limiter**: 2:1 compression ratio above 85% peak threshold prevents intersample clipping.
+* **Modern Responsive Web Dashboard (v4.4)**:
+  * Glassmorphism & dark-mode styling optimized for desktop and mobile devices.
+  * **Remote Slave Reboot**: Dedicated buttons and REST API (`POST /api/slaves/reboot`) to reboot all slaves or individual slaves without restarting the Master.
+  * Live status cards, real-time volume slider, mode switching, playout delay tuning, and 5-band EQ sliders.
+  * Standalone local HTML preview mode included (`web_preview.html`).
 * **Resilient Connection Watchdogs**:
   * **TCP Inactivity Watchdog**: Slave automatically reconnects if no data is received for 5 seconds.
   * **Jitter Buffer Idle Auto-Reset**: 500ms queue empty detection ensures smooth pause/resume without decoder stalls.
-* **Responsive Dark-Mode Web Dashboard**:
-  * Live status monitoring with green/red (🟢/🔴) slave connection indicators.
-  * Instant volume control, mode switching, playout delay tuning, and 5-band EQ sliders.
-  * Standalone local HTML preview mode included (`web_preview.html`).
 
 ---
 

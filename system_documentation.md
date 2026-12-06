@@ -175,6 +175,19 @@ struct __attribute__((packed)) SlaveAnnouncePacket {
 };
 ```
 
+### 4.5 `SlaveRebootPacket` (v4.4 Remote Slave Reboot)
+Size: `12` bytes. Distinct size avoids packet collision with any other configuration structure.
+```cpp
+#define SLAVE_REBOOT_MAGIC 0x52424F54 // "RBOT"
+struct __attribute__((packed)) SlaveRebootPacket {
+  uint8_t packet_type;   // CFG_SLAVE_REBOOT (3)
+  uint32_t magic;        // 0x52424F54
+  uint8_t target_mac[6]; // FF:FF:FF:FF:FF:FF for broadcast (all slaves) or specific MAC
+  uint8_t reserved;
+};
+```
+* **Security & Isolation**: Master sends to multicast (`239.0.0.1:1235`) and slave unicast IPs repeated 3 times. The Master's own receiver discards this packet. Slaves inspect the magic number and target MAC before executing an asynchronous reboot with a staggered delay based on MAC address.
+
 ---
 
 ## 5. Dual Wi-Fi Mode Architecture (AP & STA Synchronization)
@@ -279,6 +292,8 @@ In `jitter_buffer_task`, if `is_prefilled` is true but `network_packet_queue` re
 | `broadcast_wifi` | None | Forces immediate broadcast of Wi-Fi credentials. | `broadcast_wifi` |
 | `set_role` | `<id\|mac>,<left\|right\|stereo>` | Sets speaker audio channel assignment. | `set_role,Slave1,left` |
 | `set_delay` | `<id\|mac>,<ms>` | Sets per-slave playout latency offset. | `set_delay,Slave1,15` |
+| `set_name` | `<#\|mac>,<name>` | Assigns a custom friendly name to a slave. | `set_name,1,Living Left` |
+| `reboot_slaves` | `[<#\|mac>]` | Remotely reboots all slaves (or a single slave). Master stays online. | `reboot_slaves` |
 | `set_volume` | `<0-100>` | Adjusts global digital audio volume. | `set_volume,85` |
 | `set_system_delay`| `<udp\|tcp>,<ms>` | Configures global playout target latency. | `set_system_delay,udp,30` |
 | `set_drop_threshold`| `<1-250>` | Configures TCP slow-client drop threshold. | `set_drop_threshold,15` |
@@ -304,8 +319,9 @@ All endpoints operate on port `80`.
 | `/api/wifi/ap` | `POST` | JSON: `{"ssid":"", "pass":""}` | Saves Access Point credentials. |
 | `/api/wifi/home` | `POST` | JSON: `{"ssid":"", "pass":""}` | Saves home router credentials and broadcasts to slaves. |
 | `/api/wifi/broadcast` | `POST` | None | Triggers Wi-Fi credentials broadcast. |
-| `/api/slaves` | `GET` | None | Returns JSON array of all paired slave nodes, roles, and delays. |
+| `/api/slaves` | `GET` | None | Returns JSON array of all paired slave nodes, roles, delays, and IP addresses. |
 | `/api/slaves/bulk_update` | `POST` | JSON array of slaves | Performs bulk update of slave names, roles, and delays. |
+| `/api/slaves/reboot` | `POST` | Optional: `?mac=XX:XX:XX:XX:XX:XX` | Remotely reboots all slaves (or single targeted slave). Master is unaffected. |
 
 ---
 

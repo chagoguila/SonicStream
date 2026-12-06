@@ -28,7 +28,7 @@
 // =================================================================================
 
 // --- Bluetooth Device Name ---
-#define BT_DEVICE_NAME "SonicStream v4.3"
+#define BT_DEVICE_NAME "SonicStream v5.2"
 
 // --- I2S Output to Master WROVER ---
 #define I2S_BCK_PIN 25  // Bit Clock
@@ -135,10 +135,11 @@ void setup() {
   cfg.bits_per_sample = BITS_PER_SAMPLE;
   cfg.channels = 2;
   cfg.channel_format = I2SChannelSelect::Stereo;
-  // v4.2: Reduced buffers for lower latency (~12ms)
-  // Safe on hardwired I2S cable - no jitter risk
-  cfg.buffer_count = 4;
+  // v5.2: ~40ms DMA cushion (14 * 512 bytes = 7168 bytes = 40.6ms at 44.1kHz stereo 16-bit)
+  // Absorbs smartphone CPU/WiFi-BT TDD scheduling jitter while keeping latency low for Video Mode.
+  cfg.buffer_count = 14;
   cfg.buffer_size = 512;
+  cfg.auto_clear = true; // Output clean silence on pause/underrun instead of repeating last buffer
   i2s_stream.begin(cfg);
 
   Serial.println("I2S initialized successfully");
